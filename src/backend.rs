@@ -381,6 +381,10 @@ pub trait Backend: Send {
     }
     /// out[r] = argmax of row r of x (`rows` rows of n floats), first index on ties.
     fn argmax_rows(&self, x: u64, n: usize, rows: usize, out: u64) -> anyhow::Result<()>;
+    /// Fork H1: the 64 largest of each of `rows` rows of n logits (larger first, then smaller index; non-finite as
+    /// -inf) into `out`: per row 64 values, then 64 indices as i32 bits. `part`: scratch of rows * 64 * 64 * 2
+    /// words. Ok(false) when the backend has none (the caller reads the whole rows).
+    fn topk_rows(&self, _x: u64, _n: usize, _rows: usize, _part: u64, _out: u64) -> anyhow::Result<bool> { Ok(false) }
     /// Row r: vector r % per (n floats) of token r / per, tokens `stride` floats apart.
     fn l2_norm(&self, x: u64, n: usize, per: usize, stride: usize, rows: usize, eps: f32) -> anyhow::Result<()>;
     /// `heads` rows of `stride` floats, `per` per token; token t is at position step[0] + t.
