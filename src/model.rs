@@ -854,7 +854,11 @@ impl<'a> Model<'a> {
     }
 
     /// The PLE input of `token`: its 16 table rows, head after head (empty for models without PLE).
-    pub fn ple_embed(&self, prev: &mut [i64; 2], token: u32) -> Vec<f32> {
+    pub fn ple_embed(&self, prev: &mut [i64; 2], token: u32) -> Vec<f32> { self.ple_embed_ahead(prev, token, false) }
+
+    /// `ple_embed`; `ahead` (fork F8, decode only): see below. A prefill reads its prompt's rows in order, where
+    /// 16 madvise calls a token cost 1.5 % of its speed for nothing.
+    pub fn ple_embed_ahead(&self, prev: &mut [i64; 2], token: u32, ahead: bool) -> Vec<f32> {
         let rows = self.ple_rows(prev, token);
         if rows.is_empty() { return Vec::new() }
         let (table, d) = (self.w.get("per_layer_token_embd.weight").unwrap(), self.cfg.n_embd_ple);
@@ -862,6 +866,13 @@ impl<'a> Model<'a> {
         let direct = self.ple.as_ref().and_then(|p| p.direct.as_ref());
         // ponytail: no row cache; each token reads its 16 rows from the drive. Cache hot rows if a drive is too slow.
         let mut buf = Vec::new();
+        // Fork F8: through the map, ask for all rows first (MADV_WILLNEED starts their reads at once), so the rows
+        // that are not in the page cache cost about one drive read together instead of one page fault after another
+        // (Qwen4 on ext4, a model larger than RAM: ~3 major faults a token, up to 1 ms before the next launch).
+        if ahead && direct.is_none() && std::env::var("STRATA_PLE_WILLNEED").map_or(true, |v| v != "0") {
+            let rb = table.row_bytes();
+            for &r in &rows { crate::weights::will_need(table.data.as_ptr() as usize + r as usize * rb, rb); }
+        }
         for (r, e) in rows.into_iter().zip(emb.chunks_exact_mut(d)) {
             match direct.map(|f| f.read(r as usize, &mut buf)) {
                 Some(Ok(b)) => table.row_of(b, e),

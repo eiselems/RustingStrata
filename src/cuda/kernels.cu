@@ -936,7 +936,8 @@ template <> struct QS<12> : QI<12> {
 #endif
 
 template <int T, int SBB, bool P, class Q = QI<T>>
-__device__ __forceinline__ void gemv_row_q(const u8* __restrict__ w, const signed char* qs, const float* xd, float* y, int row, int cols, float sc = 1.0f) {
+__device__ __forceinline__ void gemv_row_q(const u8* __restrict__ w, const signed char* qs, const float* xd, float* y, int row, int cols, float sc = 1.0f,
+                                           bool act = false) {
     int lane = threadIdx.x & 31;
     float acc = 0.0f;
     auto sb = [&](int s) {
@@ -951,7 +952,8 @@ __device__ __forceinline__ void gemv_row_q(const u8* __restrict__ w, const signe
     for (int s = 0; s < cols >> 8; s++) sb(s);
     if (P && (cols & 255) > lane * 8) sb(cols >> 8);
     acc = warp_sum(acc);
-    if (lane == 0) y[row] = acc * sc;
+    // act (fork F4): hc_silu fused as in gemv_row: silu(y * sc), sc = 1 / hc, for a matrix of scale 1.
+    if (lane == 0) y[row] = act ? silu(acc * sc) : acc * sc;
 }
 
 // gemv_row_q for nt <= 4 inputs: x t is qs + t * cols with scales xd + t * cols / 32; y t is y + t * ys.
@@ -1064,6 +1066,9 @@ FTYPES(DEF_FGEMV)
                                            const signed char* xq, long long w2, long long y2, int rows2,        \
                                            float sc1, float sc2) {                                              \
         extern __shared__ __align__(16) signed char sx[];                                                       \
+        /* rows2 < 0 (fork F4): silu(y * sc1) for the first matrix, -rows2 rows in the second (gemvq2_silu). */  \
+        bool act = rows2 < 0 && blockIdx.z == 0;                                                                \
+        rows2 = abs(rows2);                                                                                     \
         const signed char* xs = xq ? xq : sx;                                                                   \
         const float* xd = (const float*)(xs + cols);                                                       \
         QS<T>::load();                                                                                          \
@@ -1073,7 +1078,7 @@ FTYPES(DEF_FGEMV)
         w += blockIdx.z * w2; y = (float*)((char*)y + blockIdx.z * y2); if (blockIdx.z) rows = rows2;           \
         int nw = blockDim.x >> 5, warp = threadIdx.x >> 5;                                                      \
         int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw);                            \
-        for (int row = r0; row < r1; row += nw) gemv_row_q<T, SBB, P, QS<T>>(w + row * ROWB(cols, SBB), xs, xd, y, row, cols, sc); \
+        for (int row = r0; row < r1; row += nw) gemv_row_q<T, SBB, P, QS<T>>(w + row * ROWB(cols, SBB), xs, xd, y, row, cols, sc, act); \
     }                                                                                                           \
     extern "C" __global__ void moe_gemv_##NAME(const u8* w, const int* ids, long long stride, const float* x,  \
                                                int x_stride, int xg, float* y, int rows, int cols, int rpw,      \
@@ -4054,8 +4059,9 @@ extern "C" __global__ void hc_mix(const float* xn, const float* g, float* out, i
 // grid = (hc, tokens), block 512, block (c, t) on stream c of token t. It adds `out` to its stream, then runs
 // rms_norm's code on it. `out` is cleared (clear) by the last block of the token to finish (ticket counter `cnt`,
 // which that block puts back to 0), so no block clears it while another still reads it.
+// Fork F5: xq not null: also the quant_xq layout of the nt tokens' xn rows (hc * n values each) for the down GEMV.
 extern "C" __global__ void hc_write_norm(float* r, float* out, const float* inj, const float* w, float* xn, int n, int hc,
-                                         int clear, float eps, unsigned int* cnt) {
+                                         int clear, float eps, unsigned int* cnt, signed char* xq) {
     int c = blockIdx.x, t = blockIdx.y;
     float* xr = r + ((size_t)t * hc + c) * n;
     float* ot = out + (size_t)t * n;
@@ -4080,6 +4086,15 @@ extern "C" __global__ void hc_write_norm(float* r, float* out, const float* inj,
         o[i] = a; o[i + bd] = b; o[i + 2 * bd] = cc; o[i + 3 * bd] = d;
     }
     for (; i < n; i += bd) o[i] = xr[i] * sc * w[i];
+    if (xq) {
+        __syncthreads();
+        size_t d = (size_t)hc * n, b = (size_t)t * d + (size_t)c * n;
+        for (int i0 = 0; i0 < n; i0 += blockDim.x * 8) {
+            int j = i0 + threadIdx.x * 8;
+            unsigned m = __ballot_sync(0xffffffff, j < n);
+            if (j < n) quant8(*(const float4*)(o + j), *(const float4*)(o + j + 4), (int)(b + j), xq, (float*)(xq + gridDim.y * d), m);
+        }
+    }
     if (!clear) return;
     __shared__ unsigned int ticket;
     __threadfence();
@@ -4094,13 +4109,17 @@ extern "C" __global__ void hc_write_norm(float* r, float* out, const float* inj,
 // hc_mix (plain streams) and then quant_xq of its output in one launch, with the bits of the two: each thread mixes 8
 // values and quantizes them as quant_x maps them (4 threads a 32-value scale). grid = (n / 256 rounded up, tokens),
 // one warp a block; the int8 rows of the nt tokens then their scales at xq, as quant_xq writes them.
+// Fork (F3): one warp a block covers 64 values with its lanes split 8 x 4: lane x + 8 y mixes values 8x.. of stream
+// y (and y + 4, ...), the streams are summed over the lanes with shuffles, and the y = 0 lanes write and quantize.
+// grid = (n / 64 rounded up, tokens): 4x the blocks of the one-lane-per-8-values version, whose 8 blocks on a 46-SM
+// card spent its 5 us on load latency (Qwen4: hc 4, n 2048, 80 launches a token).
 extern "C" __global__ void hc_mix_q(const float* xn, const float* g, float* out, int n, int hc, signed char* xq, int nt) {
-    int t = blockIdx.y, i = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
-    unsigned m = __ballot_sync(0xffffffff, i < n);
-    if (i >= n) return;
+    int t = blockIdx.y, lane = threadIdx.x, x = lane & 7, y = lane >> 3;
+    int i = (blockIdx.x * 8 + x) * 8;
+    bool ok = i < n;
     size_t b = (size_t)t * hc * n + i;
     float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f), c = a;
-    for (int k = 0; k < hc; k++) {
+    if (ok) for (int k = y; k < hc; k += 4) {
         float4 xa = *(const float4*)(xn + b + (size_t)k * n), xc = *(const float4*)(xn + b + (size_t)k * n + 4);
         float4 ga = *(const float4*)(g + b + (size_t)k * n), gc = *(const float4*)(g + b + (size_t)k * n + 4);
         a.x += xa.x * sigmoid(ga.x) / (float)hc; a.y += xa.y * sigmoid(ga.y) / (float)hc;
@@ -4108,6 +4127,15 @@ extern "C" __global__ void hc_mix_q(const float* xn, const float* g, float* out,
         c.x += xc.x * sigmoid(gc.x) / (float)hc; c.y += xc.y * sigmoid(gc.y) / (float)hc;
         c.z += xc.z * sigmoid(gc.z) / (float)hc; c.w += xc.w * sigmoid(gc.w) / (float)hc;
     }
+#pragma unroll
+    for (int o = 8; o < 32; o <<= 1) {
+        a.x += __shfl_xor_sync(0xffffffff, a.x, o); a.y += __shfl_xor_sync(0xffffffff, a.y, o);
+        a.z += __shfl_xor_sync(0xffffffff, a.z, o); a.w += __shfl_xor_sync(0xffffffff, a.w, o);
+        c.x += __shfl_xor_sync(0xffffffff, c.x, o); c.y += __shfl_xor_sync(0xffffffff, c.y, o);
+        c.z += __shfl_xor_sync(0xffffffff, c.z, o); c.w += __shfl_xor_sync(0xffffffff, c.w, o);
+    }
+    unsigned m = __ballot_sync(0xffffffff, ok && y == 0);
+    if (!ok || y != 0) return;
     float* o = out + (size_t)t * n + i;
     *(float4*)o = a; *(float4*)(o + 4) = c;
     quant8(a, c, i, xq + (size_t)t * n, (float*)(xq + (size_t)nt * n) + t * (n / 32), m);

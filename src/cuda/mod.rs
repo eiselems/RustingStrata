@@ -1611,13 +1611,21 @@ impl Backend for Gpu {
         self.gemvq_pair(w, x, x_stride, xq, y, y_stride, nt, (0, 0, 0, 1.0f32), 1)
     }
 
-    fn gemvq2_silu(&self, a: &GpuTensor, b: &GpuTensor, x: u64, ya: u64, yb: u64, sc: f32) -> anyhow::Result<bool> {
+    fn gemvq2_silu(&self, a: &GpuTensor, b: &GpuTensor, x: u64, xq: u64, ya: u64, yb: u64, sc: f32) -> anyhow::Result<bool> {
         // The fused silu keeps hc_silu's bits only for a matrix of scale 1 (y * 1 * sc == y * sc).
-        if !Self::float_ty(a.ty) || a.ty != b.ty || a.cols != b.cols || a.rows < b.rows || a.scale != 1.0 { return Ok(false); }
+        // Fork F4: the quantized GEMV (gemv_q8_0 for Qwen4's hc_*_down) takes the same xq = 1 flag.
+        if !(Self::float_ty(a.ty) || std::env::var("STRATA_HC_SILU_Q").map_or(true, |v| v != "0")) || a.ty != b.ty || a.cols != b.cols || a.rows < b.rows || a.scale != 1.0 { return Ok(false); }
         let (ncols, k1) = Self::gemv_cols("gemv", a.ty, a.cols)?;
         let (mut c, rpw) = Self::gemv_cfg(a.ty, a.rows, a.cols, 1);
         c.grid_dim.2 = 2;
-        launch!(self, &k1, c, a.ptr, x, ya, a.rows as i32, ncols, rpw, 1u64, b.ptr as i64 - a.ptr as i64, yb as i64 - ya as i64, b.rows as i32, sc, b.scale);
+        if Self::float_ty(a.ty) {
+            launch!(self, &k1, c, a.ptr, x, ya, a.rows as i32, ncols, rpw, 1u64, b.ptr as i64 - a.ptr as i64, yb as i64 - ya as i64, b.rows as i32, sc, b.scale);
+        } else {
+            // Fork F4/F5: the quantized GEMV flags the silu by a negative row count of the second matrix, and reads
+            // x pre-quantized at xq (hc_write_norm_q) when not 0.
+            if xq != 0 { c.shared_mem_bytes = 0; }
+            launch!(self, &k1, c, a.ptr, x, ya, a.rows as i32, ncols, rpw, xq, b.ptr as i64 - a.ptr as i64, yb as i64 - ya as i64, -(b.rows as i32), sc, b.scale);
+        }
         Ok(true)
     }
 
@@ -2092,17 +2100,22 @@ impl Backend for Gpu {
     }
 
     fn hc_write_norm(&self, r: u64, out: u64, inj: u64, w: u64, xn: u64, n: usize, hc: usize, nt: usize, clear: bool, eps: f32, cnt: u64) -> anyhow::Result<()> {
-        if cnt == 0 {
+        self.hc_write_norm_q(r, out, inj, w, xn, n, hc, nt, clear, eps, cnt, 0)
+    }
+
+    fn hc_write_norm_q(&self, r: u64, out: u64, inj: u64, w: u64, xn: u64, n: usize, hc: usize, nt: usize, clear: bool, eps: f32, cnt: u64, xq: u64) -> anyhow::Result<()> {
+        if cnt == 0 || (xq != 0 && n % 256 != 0) {
             self.hc_write(r, out, inj, n, hc, nt, clear)?;
-            return self.rms_norm_streams(r, w, xn, n, hc, nt, eps);
+            self.rms_norm_streams(r, w, xn, n, hc, nt, eps)?;
+            return if xq != 0 { self.quant_xq(xn, hc * n, hc * n, nt, xq) } else { Ok(()) };
         }
-                launch!(self, "hc_write_norm", cfg((hc as u32, nt as u32), 512, 0), r, out, inj, w, xn, n as i32, hc as i32, clear as i32, eps, cnt);
+        launch!(self, "hc_write_norm", cfg((hc as u32, nt as u32), 512, 0), r, out, inj, w, xn, n as i32, hc as i32, clear as i32, eps, cnt, xq);
         Ok(())
     }
 
     fn hc_mix_q(&self, xn: u64, g: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64) -> anyhow::Result<()> {
         if xq == 0 || n % 32 != 0 { return self.hc_mix(xn, g, out, n, hc, nt).and_then(|_| if xq != 0 { self.quant_xq(out, n, n, nt, xq) } else { Ok(()) }); }
-        launch!(self, "hc_mix_q", cfg((n.div_ceil(256) as u32, nt as u32), 32, 0), xn, g, out, n as i32, hc as i32, xq, nt as i32);
+        launch!(self, "hc_mix_q", cfg((n.div_ceil(64) as u32, nt as u32), 32, 0), xn, g, out, n as i32, hc as i32, xq, nt as i32);
         Ok(())
     }
 
