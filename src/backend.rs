@@ -334,6 +334,12 @@ pub trait Backend: Send {
     }
     /// Whether this backend supports indexed-row GEMV (`gemv_rows`).
     fn supports_gemv_rows(&self) -> bool { false }
+    /// Fork F10: `gemvq_rows` runs (quantized row-subset GEMV on an already quantized x).
+    fn supports_gemvq_rows(&self) -> bool { false }
+    /// `y[i] = W[ids[i]] x` for `i < n_rows`, x quantized at `xq` (the `quant_xq` layout of one row).
+    fn gemvq_rows(&self, _w: &GpuTensor, _xq: u64, _ids: u64, _n_rows: usize, _y: u64) -> anyhow::Result<()> {
+        anyhow::bail!("gemvq_rows unsupported on this backend")
+    }
     /// `y[i] = W[ids[i]] x` for `i < n_rows` (indexed subset of rows of `w`).
     fn gemv_rows(&self, _w: &GpuTensor, _x: u64, _ids: u64, _n_rows: usize, _y: u64) -> anyhow::Result<()> {
         anyhow::bail!("gemv_rows unsupported on this backend")

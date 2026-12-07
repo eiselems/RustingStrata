@@ -1103,6 +1103,18 @@ FTYPES(DEF_FGEMV)
         int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw);                            \
         for (int row = r0; row < r1; row += nw)                                                                \
             gemv_row_q<T, SBB, P, QS<T>>(we + row * ROWB(cols, SBB), xs, xd, y + (size_t)k * rows, row, cols);    \
+    }                                                                                                           \
+    /* Fork F10: y[i] = W[ids[i]] x for i < n, x already quantized (xq: values, then scales); the MTP draft   */ \
+    /* head's vocab shortlist on a hyper-connection model.                                                    */ \
+    extern "C" __global__ void gemv_rows_##NAME(const u8* w, const int* ids, int n, const signed char* xq,     \
+                                                float* y, int cols, int rpw) {                                  \
+        QS<T>::load();                                                                                          \
+        if (QS<T>::SH) __syncthreads();                                                                         \
+        const float* xd = (const float*)(xq + cols);                                                            \
+        int nw = blockDim.x >> 5, warp = threadIdx.x >> 5;                                                      \
+        int r0 = blockIdx.x * nw * rpw + warp, r1 = min(n, r0 - warp + nw * rpw);                               \
+        for (int row = r0; row < r1; row += nw)                                                                \
+            gemv_row_q<T, SBB, P, QS<T>>(w + (size_t)ids[row] * ROWB(cols, SBB), xq, xd, y, row, cols);        \
     }
 ITYPES(DEF_IGEMV)
 

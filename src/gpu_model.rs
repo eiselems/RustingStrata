@@ -416,7 +416,8 @@ pub(crate) fn dflash_check(m: &Model, dc: &crate::config::DFlashConfig) -> anyho
 fn build_shortlist(m: &Model, gpu: &dyn Backend, output: Option<&GpuTensor>) -> anyhow::Result<Option<Shortlist>> {
     if std::env::var_os("STRATA_MTP_FULL_VOCAB").is_some() { return Ok(None); }
     let c = &m.cfg;
-    if c.n_vocab <= 65536 || !gpu.supports_gemv_rows() { return Ok(None); }
+    // Fork F10: a hyper-connection draft head (Qwen4) takes the quantized row subset (`gemvq_rows`).
+    if c.n_vocab <= 65536 || !(gpu.supports_gemv_rows() || c.hc_n > 0 && gpu.supports_gemvq_rows()) { return Ok(None); }
     let Some(out) = output else { return Ok(None); };
     if out.ty.float_x() { return Ok(None); }
     let Ok(crate::gguf::Value::Arr(arr)) = m.w.g.get("tokenizer.ggml.tokens") else { return Ok(None); };
@@ -1143,6 +1144,7 @@ impl<'a> GpuModel<'a> {
             } else {
                 let short = build_shortlist(m, &*gpu, output.as_ref())?;
                 let has_short = short.is_some();
+                if let Some(s) = &short { crate::say!("MTP draft head: vocab shortlist {} of {} tokens", s.ids.len(), c.n_vocab); }
                 Some(MtpHead {
                     layer: load_layer(il, LayerKind::Attn)?,
                     eh_proj: Some(lt(il, "nextn.eh_proj.weight")?),
@@ -1491,20 +1493,18 @@ impl<'a> GpuModel<'a> {
     }
 
     pub(super) fn note_short_tokens(&self, tokens: &[u32]) {
+        // Fork F10: a sliding window, not a sequence count. `short_oob` holds one bit per token of the last 64 (1 = not
+        // in the shortlist); the shortlist is off while more than 4 of them are outside it and on again after. A
+        // reply that quotes a few CJK or full-width characters (code with a DeepSeek template: `<｜User｜>`) would
+        // otherwise drop it for the rest of the sequence; a draft the shortlist cannot make only costs a rejection.
         let track = |short: &Option<Shortlist>, oob_c: &std::cell::Cell<usize>, use_c: &std::cell::Cell<bool>| {
-            if !use_c.get() { return; }
             let Some(sl) = short else { return };
-            let mut oob = oob_c.get();
+            let mut m = oob_c.get() as u64;
             for &tok in tokens {
-                if !sl.in_set.get(tok as usize).copied().unwrap_or(false) {
-                    oob += 1;
-                    if oob > 4 {
-                        use_c.set(false);
-                        break;
-                    }
-                }
+                m = (m << 1) | u64::from(!sl.in_set.get(tok as usize).copied().unwrap_or(false));
             }
-            oob_c.set(oob);
+            oob_c.set(m as usize);
+            use_c.set(m.count_ones() <= 4);
         };
         let t = self.tail();
         if let Some(h) = &t.mtp { track(&h.short, &h.short_oob, &h.use_short); }
@@ -3795,7 +3795,8 @@ impl<'a> GpuModel<'a> {
         let Some(h) = self.mtp.as_mut() else { bail!("MTP head not loaded") };
         if h.pos + nt > self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
         let fast = h.eagle.is_some() || (self.cache.as_ref().is_some_and(|c| c.fully_resident()) && self.gpu.moe_mailbox_optional());
-        let short_on = head && allow_short && h.hc_head.is_none() && h.eagle.is_none() && h.short.is_some() && h.use_short.get();
+        let short_on = head && allow_short && h.eagle.is_none() && h.short.is_some() && h.use_short.get()
+            && (h.hc_head.is_none() && self.gpu.supports_gemv_rows() || h.hc_head.is_some() && self.gpu.supports_gemvq_rows());
         let seq = match h.worker.as_mut() { Some(w) if !fast => w.begin(), _ => 0 };
         let g = &self.gpu;
         let emb: Vec<f32> = tokens.iter().flat_map(|&t| self.m.embed(t)).collect();
@@ -3929,8 +3930,17 @@ impl<'a> GpuModel<'a> {
             let last = x + 4 * ((nt - 1) * d) as u64;
             if short_on {
                 let sl = h.short.as_ref().unwrap();
-                g.rms_norm(last, 0, h.head_norm.as_ref().unwrap().ptr, hp, 0, ne, 1, eps)?;
-                g.gemv_rows(self.output.as_ref().unwrap(), hp, sl.buf.addr(), sl.ids.len(), self.logits.addr())?;
+                match &h.hc_head {
+                    // Fork F10: the hyper-connection read leaves x quantized in "hq" (as for the full head's gemvq).
+                    Some(hr) => {
+                        self.hc_read(hr, last, 1, &self.hc_at(), None)?;
+                        g.gemvq_rows(self.output.as_ref().unwrap(), self.bufs["hq"].addr(), sl.buf.addr(), sl.ids.len(), self.logits.addr())?;
+                    }
+                    None => {
+                        g.rms_norm(last, 0, h.head_norm.as_ref().unwrap().ptr, hp, 0, ne, 1, eps)?;
+                        g.gemv_rows(self.output.as_ref().unwrap(), hp, sl.buf.addr(), sl.ids.len(), self.logits.addr())?;
+                    }
+                }
                 g.argmax_rows(self.logits.addr(), sl.ids.len(), 1, self.amax.addr())?;
             } else {
                 match &h.hc_head {
