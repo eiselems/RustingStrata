@@ -25,7 +25,22 @@ pub struct LayerExperts {
     host: Option<[u64; 3]>,
 }
 
-struct Pool { buf: Buf, slot_bytes: usize, owner: Vec<(usize, usize)> }
+/// `owner[pos]` holds the expert in position `pos`: positions below the buffer's slot count are the buffer's slots,
+/// the rest the `extra` slots lent by the prefill scratch (`attach_lend`). Tables hold slot indices relative to
+/// `base` (the lowest slot address), so kernels find every slot at `base + idx * slot_bytes`.
+struct Pool { buf: Buf, slot_bytes: usize, owner: Vec<(usize, usize)>, base: u64, extra: Vec<u64> }
+
+impl Pool {
+    fn cap(&self) -> usize { self.buf.len() / self.slot_bytes }
+    fn addr(&self, pos: usize) -> u64 {
+        if pos < self.cap() { self.buf.addr() + (pos * self.slot_bytes) as u64 } else { self.extra[pos - self.cap()] }
+    }
+    fn idx(&self, pos: usize) -> i32 { ((self.addr(pos) - self.base) / self.slot_bytes as u64) as i32 }
+}
+
+/// The prefill scratch's slab, lent to the pools as extra slots between prompts (`STRATA_LEND_PREFILL`, default on).
+/// `out`: the slab belongs to the prefill now and the extra slots hold no expert.
+struct Lend { buf: Buf, out: bool }
 
 /// Slots for `frac` of a pool's `k` experts, at least `min` and at most `k`.
 fn pool_slots(frac: f64, k: usize, min: usize) -> usize { ((frac * k as f64) as usize).max(min).min(k) }
@@ -38,7 +53,8 @@ fn alloc_pools(gpu: &dyn Backend, specs: &[(usize, usize)], mut frac: f64, min: 
     loop {
         let r = specs.iter().map(|&(slot_bytes, k)| {
             let slots = pool_slots(frac, k, min);
-            Ok(Pool { buf: gpu.zeros::<u8>(slots * slot_bytes)?, slot_bytes, owner: Vec::with_capacity(slots) })
+            let buf = gpu.zeros::<u8>(slots * slot_bytes)?;
+            Ok(Pool { base: buf.addr(), buf, slot_bytes, owner: Vec::with_capacity(slots), extra: Vec::new() })
         }).collect::<anyhow::Result<Vec<_>>>();
         match r {
             Ok(p) => return Ok(p),
@@ -78,6 +94,7 @@ pub struct ExpertCache {
     pub swaps: usize,
     /// The experts are read in place from the mapped model file (`map_experts`): no pools, every expert resident.
     mapped: bool,
+    lend: Option<Lend>,
 }
 
 /// Where routing profiles and calibration files live: `$XDG_CACHE_HOME`, `%LOCALAPPDATA%` on Windows, else
@@ -235,7 +252,7 @@ impl ExpertCache {
             });
         }
         let prompt = vec![0.0; counts.len()];
-        let mut cache = ExpertCache { pools, specs: pool_specs, full: (0, 0), layers: out, n_expert: n, counts, long, prompt, steady, profile, recorded: false, swaps: 0, mapped };
+        let mut cache = ExpertCache { pools, specs: pool_specs, full: (0, 0), layers: out, n_expert: n, counts, long, prompt, steady, profile, recorded: false, swaps: 0, mapped, lend: None };
         if mapped { return Ok(cache); }
         cache.fill(m, gpu)?;
         cache.full = (cache.slot_bytes_total(), cache.slots());
@@ -285,6 +302,8 @@ impl ExpertCache {
         if want.iter().zip(&self.pools).all(|(&w, p)| w == p.buf.len() / p.slot_bytes) { return Ok(false); }
         for l in self.layers.iter_mut().flatten() { l.table.fill(-1); }
         self.pools.clear();
+        // The new pools sit elsewhere: the slab's slots would not line up with them any more.
+        if self.lend.take().is_some() { crate::say!("expert slots: resized, the prefill slab is no longer lent"); }
         self.pools = alloc_pools(gpu, &self.specs, frac, 1)?;
         self.fill(m, gpu)?;
         Ok(true)
@@ -299,14 +318,19 @@ impl ExpertCache {
         debug_assert!(!self.mapped, "a mapped cache has no pools; its table is the expert id");
         let lx = self.layers[il].as_mut().unwrap();
         let pool = &mut self.pools[lx.pool];
+        // A buffer slot, or an extra slot in the lent slab.
+        let (dst, at) = if slot < pool.cap() { (&pool.buf, slot * pool.slot_bytes) } else {
+            let l = self.lend.as_ref().expect("an extra slot without a lent slab");
+            debug_assert!(!l.out, "placing into a slab the prefill holds");
+            (&l.buf, (pool.addr(slot) - l.buf.addr()) as usize)
+        };
         for (name, mat) in MATS.iter().zip(&lx.mats) {
             let t = m.w.layer(il, name)?.expert(e, self.n_expert);
-            let o = slot * pool.slot_bytes + mat.off;
             debug_assert_eq!(t.data.len(), mat.bytes);
-            gpu.htod(t.data, &pool.buf, o)?;
+            gpu.htod(t.data, dst, at + mat.off)?;
             if drop { crate::weights::drop_cached(t.data) } else { crate::weights::cold(t.data) }
         }
-        lx.table[e] = slot as i32;
+        lx.table[e] = pool.idx(slot);
         if sync { self.sync_table(gpu, il)?; }
         Ok(())
     }
@@ -323,7 +347,8 @@ impl ExpertCache {
     pub fn mat_addrs(&self, lx: &LayerExperts) -> [(u64, usize); 3] {
         match lx.host {
             Some(h) => [0, 1, 2].map(|i| (h[i], lx.mats[i].bytes)),
-            None => { let p = &self.pools[lx.pool]; lx.mats.map(|m| (p.buf.addr() + m.off as u64, p.slot_bytes)) }
+            // From the pool's base, which sits below its buffer when lent slab slots lie lower (fork E4).
+            None => { let p = &self.pools[lx.pool]; lx.mats.map(|m| (p.base + m.off as u64, p.slot_bytes)) }
         }
     }
     pub fn mapped(&self) -> bool { self.mapped }
@@ -331,6 +356,117 @@ impl ExpertCache {
     pub fn mapped_bytes(&self) -> usize {
         if self.mapped { self.layers.iter().flatten().map(|l| l.mats.iter().map(|m| m.bytes).sum::<usize>()).sum::<usize>() * self.n_expert } else { 0 }
     }
+
+    /// Lend `slab` (the prefill scratch) to the pools as extra slots between prompts. Each pool gets a share of the
+    /// slab in proportion to its size, at addresses a whole number of slots away from its buffer, so one base and
+    /// stride still address every slot of a layer (decode graphs keep their addresses). The slots are filled here
+    /// and by every `take_back`; `lend_out` empties them before a chunked prefill. Returns the extra slots.
+    pub fn attach_lend(&mut self, m: &Model, gpu: &dyn Backend, slab: Buf) -> anyhow::Result<usize> {
+        let sum: usize = self.pools.iter().map(|p| p.buf.len()).sum();
+        if sum == 0 || slab.len() == 0 { return Ok(0); }
+        let (mut at, end) = (slab.addr(), slab.addr() + slab.len() as u64);
+        let mut n = 0;
+        for p in &mut self.pools {
+            let region_end = (at + (slab.len() as u128 * p.buf.len() as u128 / sum as u128) as u64).min(end);
+            let sb = p.slot_bytes as u64;
+            let mut a = at + (p.buf.addr() as i128 - at as i128).rem_euclid(sb as i128) as u64;
+            p.extra.clear();
+            while a + sb <= region_end { p.extra.push(a); a += sb; }
+            let lo = p.extra.first().copied().unwrap_or(p.buf.addr()).min(p.buf.addr());
+            let hi = p.extra.last().copied().unwrap_or(0).max(p.buf.addr() + p.buf.len() as u64);
+            anyhow::ensure!((hi - lo) / sb < i32::MAX as u64, "lent slab too far from an expert pool");
+            p.base = lo;
+            n += p.extra.len();
+            at = region_end;
+        }
+        // The buffer slots' indices moved with the base.
+        for p in 0..self.pools.len() {
+            for pos in 0..self.pools[p].owner.len() {
+                let (il, e) = self.pools[p].owner[pos];
+                let idx = self.pools[p].idx(pos);
+                self.layers[il].as_mut().unwrap().table[e] = idx;
+            }
+        }
+        for il in 0..self.layers.len() { self.sync_table(gpu, il)?; }
+        self.lend = Some(Lend { buf: slab, out: true });
+        self.take_back(m, gpu)?;
+        Ok(n)
+    }
+
+    /// Before a chunked prefill: the experts in the lent slots go back to the CPU and the slab, zeroed as at its
+    /// allocation, belongs to the prefill. No-op when nothing is lent or it is out already.
+    pub fn lend_out(&mut self, gpu: &dyn Backend) -> anyhow::Result<()> {
+        let Some(l) = self.lend.as_mut().filter(|l| !l.out) else { return Ok(()) };
+        l.out = true;
+        let mut touched = Vec::new();
+        for p in &mut self.pools {
+            let cap = p.cap();
+            for &(il, e) in &p.owner[cap.min(p.owner.len())..] {
+                self.layers[il].as_mut().unwrap().table[e] = -1;
+                touched.push(il);
+            }
+            p.owner.truncate(cap);
+        }
+        touched.sort();
+        touched.dedup();
+        for il in touched { self.sync_table(gpu, il)?; }
+        let buf = self.lend.as_ref().unwrap().buf.clone();
+        gpu.memset(&buf)
+    }
+
+    /// After a prefill: fill the lent slots again with each pool's hottest experts on the CPU (by `counts`, then the
+    /// long-term counts). No-op when nothing is lent out.
+    pub fn take_back(&mut self, m: &Model, gpu: &dyn Backend) -> anyhow::Result<()> {
+        let Some(l) = self.lend.as_mut().filter(|l| l.out) else { return Ok(()) };
+        l.out = false;
+        let n = self.n_expert;
+        let mut touched = Vec::new();
+        for p in 0..self.pools.len() {
+            let room = self.pools[p].cap() + self.pools[p].extra.len() - self.pools[p].owner.len();
+            if room == 0 { continue; }
+            let mut cands: Vec<usize> = (0..self.counts.len())
+                .filter(|&i| self.layers[i / n].as_ref().is_some_and(|l| l.pool == p && l.table[i % n] < 0)).collect();
+            let score = |i: usize| self.counts[i] + 0.01 * self.long[i];
+            smallest(&mut cands, room, |&a, &b| score(b).total_cmp(&score(a)));
+            for &i in cands.iter().take(room) {
+                let pos = self.pools[p].owner.len();
+                self.pools[p].owner.push((i / n, i % n));
+                self.place(m, gpu, i / n, i % n, pos, false, false)?;
+                touched.push(i / n);
+            }
+        }
+        touched.sort();
+        touched.dedup();
+        for il in touched { self.sync_table(gpu, il)?; }
+        Ok(())
+    }
+
+    /// `STRATA_LEND_CHECK=1`: read every expert in a lent slot back from the device and compare it with the model
+    /// file. Returns (checked, mismatched) experts.
+    pub fn check_lent(&self, m: &Model, gpu: &dyn Backend) -> anyhow::Result<(usize, usize)> {
+        let Some(l) = self.lend.as_ref().filter(|l| !l.out) else { return Ok((0, 0)) };
+        let (mut n, mut bad) = (0, 0);
+        for p in &self.pools {
+            for pos in p.cap()..p.owner.len() {
+                let (il, e) = p.owner[pos];
+                let lx = self.layers[il].as_ref().unwrap();
+                anyhow::ensure!(lx.table[e] == p.idx(pos), "table of layer {il} expert {e} is {} not {}", lx.table[e], p.idx(pos));
+                let at = (p.addr(pos) - l.buf.addr()) as usize;
+                let mut ok = true;
+                for (name, mat) in MATS.iter().zip(&lx.mats) {
+                    let t = m.w.layer(il, name)?.expert(e, self.n_expert);
+                    let got = gpu.get::<u8>(&l.buf, at + mat.off, mat.bytes)?;
+                    ok &= got.as_slice() == t.data;
+                }
+                n += 1;
+                if !ok { bad += 1; }
+            }
+        }
+        Ok((n, bad))
+    }
+
+    /// Extra slots the lent slab gives the pools (0 without lending).
+    pub fn lent_slots(&self) -> usize { if self.lend.is_some() { self.pools.iter().map(|p| p.extra.len()).sum() } else { 0 } }
     /// Cache slot of expert `e` in layer `il`, or -1.
     pub fn slot(&self, il: usize, e: usize) -> i32 { self.layers[il].as_ref().map_or(-1, |l| l.table[e]) }
     pub fn resident(&self, il: usize, e: usize) -> bool { self.layers[il].as_ref().is_some_and(|l| l.table[e] >= 0) }
@@ -360,7 +496,8 @@ impl ExpertCache {
     pub fn prefetch_geom(&self, il: usize) -> Option<(u64, u64, usize, usize)> {
         let lx = self.layer(il).filter(|_| !self.mapped)?;
         let p = &self.pools[lx.pool];
-        Some((lx.table_dev.addr(), p.buf.addr(), p.slot_bytes, p.slot_bytes))
+        // The pool base: the table counts slots from there, also lent slab slots below the buffer (fork E4).
+        Some((lx.table_dev.addr(), p.base, p.slot_bytes, p.slot_bytes))
     }
 
     pub fn record(&mut self, il: usize, ids: &[i32]) {
@@ -703,7 +840,7 @@ mod tests {
     /// `resident` experts of every layer are placed. No model and no device: the placement flags are the whole state
     /// the fast path and `save_profile` read.
     fn fake(layers: usize, n: usize, resident: usize, profile: Option<PathBuf>) -> ExpertCache {
-        let pool = Pool { buf: Buf::new(0, layers * n * 128, ()), slot_bytes: 128, owner: Vec::new() };
+        let pool = Pool { buf: Buf::new(0, layers * n * 128, ()), slot_bytes: 128, owner: Vec::new(), base: 0, extra: Vec::new() };
         let ls = (0..layers).map(|_| Some(LayerExperts {
             pool: 0,
             mats: [Mat { ty: GgmlType::F32, rows: 0, cols: 0, off: 0, bytes: 128 }; 3],
