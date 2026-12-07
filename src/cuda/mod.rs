@@ -582,6 +582,8 @@ fn kernel_names_with(sm80: bool, dp4a: bool) -> Vec<String> {
     KERNELS.iter().map(|s| s.to_string())
         .chain(QTYPES.iter().flat_map(|&t| ["dequant", "gemv", "gemvn", "moe_gemv", "gemm", "gemms", "gemmm"].map(|p| kname(p, t))))
         .chain(QTYPES.iter().flat_map(|&t| ["gemv", "gemvn", "moe_gemv"].map(|p| kname(p, t) + "_p")))
+        // Fork F10: the quantized row-subset GEMV (integer types only).
+        .chain(QTYPES.iter().filter(|t| !t.float_x()).flat_map(|&t| [kname("gemv_rows", t), kname("gemv_rows", t) + "_p"]))
         .chain(QTYPES.iter().filter(int8_i).flat_map(|&t| [kname("gemmi", t), kname("gemmis", t)]))
         .chain(QTYPES.iter().filter(int8_d).map(|&t| kname("gemmd", t)))
         .chain([64, 128, 256, 512].iter().flat_map(|h| [format!("attn_decode_{h}"), format!("attn_decode_gqa_{h}")]))
@@ -1609,6 +1611,18 @@ impl Backend for Gpu {
 
     fn gemvq(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
         self.gemvq_pair(w, x, x_stride, xq, y, y_stride, nt, (0, 0, 0, 1.0f32), 1)
+    }
+
+    fn supports_gemvq_rows(&self) -> bool { std::env::var("STRATA_MTP_SHORT").map_or(true, |v| v != "0") }
+
+    fn gemvq_rows(&self, w: &GpuTensor, xq: u64, ids: u64, n_rows: usize, y: u64) -> anyhow::Result<()> {
+        if Self::float_ty(w.ty) || w.scale != 1.0 { bail!("gemvq_rows: {} (scale {}) not supported", w.ty.name(), w.scale); }
+        let (ncols, k1) = Self::gemv_cols("gemv", w.ty, w.cols)?;
+        let (mut c, rpw) = Self::gemv_cfg(w.ty, n_rows, w.cols, 1);
+        c.shared_mem_bytes = 0;
+        let kn = k1.replacen("gemv", "gemv_rows", 1);
+        launch!(self, &kn, c, w.ptr, ids, n_rows as i32, xq, y, ncols, rpw);
+        Ok(())
     }
 
     fn gemvq2n_silu(&self, a: &GpuTensor, b: &GpuTensor, x: u64, xs: usize, xq: u64, ya: u64, yb: u64, nt: usize, sc: f32) -> anyhow::Result<bool> {
