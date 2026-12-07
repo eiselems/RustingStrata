@@ -158,6 +158,9 @@ impl Scratch {
         })
     }
 
+    /// The slab, which the expert cache borrows between prompts (`ExpertCache::attach_lend`).
+    pub fn slab(&self) -> &Buf { &self.slab }
+
     /// Bytes of VRAM this scratch takes.
     pub fn bytes(&self) -> usize {
         self.slab.len()
@@ -210,6 +213,7 @@ impl GpuModel<'_> {
         // so the later chunks run with the placement the first ones showed (0 = off, the default; untested on real hardware).
         let every = std::env::var("STRATA_PF_ADAPT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
         let nchunks = tokens.len().div_ceil(chunk);
+        self.lend_experts(true)?;
         for (i, ch) in tokens.chunks(chunk).enumerate() {
             if i > 0 { let cur = self.cur; between(self)?; self.use_slot(cur); }
             self.prefill_chunk(ch, None, None)?;
@@ -218,6 +222,7 @@ impl GpuModel<'_> {
         }
         // The prompt's routing predicts the reply's: place its hot experts now instead of 64 per adapt during decode.
         self.adapt_experts()?;
+        self.lend_experts(false)?;
         let s = self.tail();
         let (g, ne) = (&s.gpu, s.m.cfg.n_embd);
         let h = s.bufs["h"].addr();
@@ -271,6 +276,24 @@ impl GpuModel<'_> {
             self.gpu.hadamard(h, 0, s[0].addr(), 0, h, self.m.cfg.n_embd, r.block, nr)?;
         }
         Ok(h)
+    }
+
+    /// `out`: hand the lent prefill slab back to the prefill (its extra expert slots empty), else fill the extra
+    /// slots again with hot experts. All parts of a split model.
+    fn lend_experts(&mut self, out: bool) -> anyhow::Result<()> {
+        let mut p = Some(&mut *self);
+        while let Some(q) = p {
+            if let Some(cache) = q.cache.as_mut() {
+                // STRATA_LEND_CHECK: the lent experts must be intact when the prefill takes the slab (nothing wrote
+                // into them during decode) and right after they are uploaded again.
+                let check = std::env::var_os("STRATA_LEND_CHECK").is_some_and(|v| v != "0");
+                if out && check { let (n, bad) = cache.check_lent(q.m, &*q.gpu)?; crate::say!("lend check before prefill: {bad} of {n} lent experts differ from the file"); }
+                if out { cache.lend_out(&*q.gpu)?; } else { cache.take_back(q.m, &*q.gpu)?; }
+                if !out && check { let (n, bad) = cache.check_lent(q.m, &*q.gpu)?; crate::say!("lend check after upload: {bad} of {n} lent experts differ from the file"); }
+            }
+            p = q.next.as_deref_mut();
+        }
+        Ok(())
     }
 
     /// Move the hot missed experts into VRAM (all parts of a split model). A fully resident cache has no hot missed
@@ -461,6 +484,9 @@ impl GpuModel<'_> {
     /// slot, and the attention splits. Row r runs at the position in `Batch::step` on its own slot's state, the KV
     /// through `Batch::kvt`; the hidden rows are left in the slab, and no position moves.
     fn prefill_chunk(&mut self, toks: &[u32], input: Option<(&[f32], &[f32])>, rows: Option<(&[usize], usize)>) -> anyhow::Result<()> {
+        // The slab may hold lent experts (image rows and batched decode come here without `prefill_with`): take it
+        // back first. The extra slots fill again after the next `prefill_with`.
+        self.lend_experts(true)?;
         self.dflash_commit_ctx()?;
         if let Some((_, first)) = &self.pf_mrope {
             if self.pf_mrope_buf.is_none() { self.pf_mrope_buf = Some(self.gpu.zeros::<i32>(8 * self.pf.as_ref().unwrap().chunk)?); }

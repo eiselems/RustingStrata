@@ -1273,6 +1273,16 @@ impl<'a> GpuModel<'a> {
             };
             Some(ExpertCache::new(m, &*gpu, budget, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
         } else { None };
+        // The prefill slab idles during decode: lend it to the expert cache as extra slots between prompts
+        // (STRATA_LEND_PREFILL=0 keeps it to the prefill). One slot only: with --parallel, batched decode runs through
+        // the prefill path and other slots decode between a prompt's chunks, so the slab would change hands every step.
+        let mut cache = cache;
+        if let (Some(ca), Some(p), 1) = (cache.as_mut(), pf.as_ref(), ns) {
+            if std::env::var("STRATA_LEND_PREFILL").map_or(true, |v| v != "0") {
+                let n = ca.attach_lend(m, &*gpu, p.slab().clone())?;
+                crate::say!("prefill slab lent to the expert cache between prompts: {n} more expert slots");
+            }
+        }
         // STRATA_MLOCK_EXPERTS has locked the experts' pages already; registering them with the device (`pin_host`,
         // HIP only) lets a prompt's staging copies DMA from the mapped file instead of a host copy through the pinned
         // ring, which held the copies under the link's rate. Qwen3.8-Flash-Next UD-IQ4_XS: 57.6 GB in 7 s at load.
