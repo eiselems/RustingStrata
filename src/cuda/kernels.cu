@@ -959,7 +959,7 @@ __device__ __forceinline__ void gemv_row_q(const u8* __restrict__ w, const signe
 // gemv_row_q for nt <= 4 inputs: x t is qs + t * cols with scales xd + t * cols / 32; y t is y + t * ys.
 template <int T, int SBB, bool P, int NT>
 __device__ __forceinline__ void gemv_row_qn(const u8* __restrict__ w, const signed char* qs, const float* xd, float* y, int ys,
-                                            int row, int cols, float sc = 1.0f) {
+                                            int row, int cols, float sc = 1.0f, bool act = false) {
     int lane = threadIdx.x & 31;
     float acc[NT] = {};
     auto sb = [&](int s) {
@@ -979,7 +979,7 @@ __device__ __forceinline__ void gemv_row_qn(const u8* __restrict__ w, const sign
 #pragma unroll
     for (int t = 0; t < NT; t++) {
         float a = warp_sum(acc[t]);
-        if (lane == 0) y[(size_t)t * ys + row] = a * sc;
+        if (lane == 0) y[(size_t)t * ys + row] = act ? silu(a * sc) : a * sc;
     }
 }
 
@@ -1115,6 +1115,9 @@ ITYPES(DEF_IGEMV)
                                             int rpw, int nt, const signed char* xq, long long w2, long long y2, \
                                             int rows2, float sc1, float sc2) {                                  \
         extern __shared__ __align__(16) signed char sx[];                                                       \
+        /* rows2 < 0 (fork F4 for MTP verify): silu(y * sc1) for the first matrix, -rows2 rows in the second. */ \
+        bool act = rows2 < 0 && blockIdx.z == 0;                                                                \
+        rows2 = abs(rows2);                                                                                     \
         const signed char* xs = xq ? xq : sx;                                                                   \
         float sc = blockIdx.z ? sc2 : sc1;                                                                      \
         w += blockIdx.z * w2; y = (float*)((char*)y + blockIdx.z * y2); if (blockIdx.z) rows = ys = rows2;      \
@@ -1125,10 +1128,10 @@ ITYPES(DEF_IGEMV)
         int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw);                            \
         for (int row = r0; row < r1; row += nw) {                                                               \
             const u8* wr = w + row * ROWB(cols, SBB);                                                         \
-            if (nt == 2) gemv_row_qn<T, SBB, P, 2>(wr, xs, xd, y, ys, row, cols, sc);                           \
-            else if (nt == 3) gemv_row_qn<T, SBB, P, 3>(wr, xs, xd, y, ys, row, cols, sc);                      \
-            else if (nt == 4) gemv_row_qn<T, SBB, P, 4>(wr, xs, xd, y, ys, row, cols, sc);                      \
-            else gemv_row_qn<T, SBB, P, 1>(wr, xs, xd, y, ys, row, cols, sc);                                   \
+            if (nt == 2) gemv_row_qn<T, SBB, P, 2>(wr, xs, xd, y, ys, row, cols, sc, act);                           \
+            else if (nt == 3) gemv_row_qn<T, SBB, P, 3>(wr, xs, xd, y, ys, row, cols, sc, act);                      \
+            else if (nt == 4) gemv_row_qn<T, SBB, P, 4>(wr, xs, xd, y, ys, row, cols, sc, act);                      \
+            else gemv_row_qn<T, SBB, P, 1>(wr, xs, xd, y, ys, row, cols, sc, act);                              \
         }                                                                                                       \
     }
 ITYPES(DEF_IGEMVN)

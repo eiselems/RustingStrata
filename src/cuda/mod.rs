@@ -1611,6 +1611,22 @@ impl Backend for Gpu {
         self.gemvq_pair(w, x, x_stride, xq, y, y_stride, nt, (0, 0, 0, 1.0f32), 1)
     }
 
+    fn gemvq2n_silu(&self, a: &GpuTensor, b: &GpuTensor, x: u64, xs: usize, xq: u64, ya: u64, yb: u64, nt: usize, sc: f32) -> anyhow::Result<bool> {
+        // Fork F4 for 2..4 tokens (the MTP verify step): gemvq2 + hc_silu of the first matrix in one gemvn launch,
+        // quantized types only. y token strides: a.rows, b.rows (the kernel's second-matrix stride).
+        if nt < 2 || nt > 4 || Self::float_ty(a.ty) || a.ty != b.ty || a.cols != b.cols || a.rows < b.rows || a.scale != 1.0
+            || std::env::var("STRATA_HC_SILU_Q").is_ok_and(|v| v == "0") { return Ok(false); }
+        let (ncols, k1) = Self::gemv_cols("gemv", a.ty, a.cols)?;
+        let (mut c, rpw) = Self::gemv_cfg(a.ty, a.rows, a.cols, 1);
+        c.shared_mem_bytes = if xq == 0 { c.shared_mem_bytes * nt as u32 } else { 0 };
+        if c.shared_mem_bytes > self.max_smem { return Ok(false); }
+        c.grid_dim.2 = 2;
+        let kn = k1.replacen("gemv", "gemvn", 1);
+        launch!(self, &kn, c, a.ptr, x, xs as i32, ya, a.rows as i32, a.rows as i32, ncols, rpw, nt as i32, xq,
+            b.ptr as i64 - a.ptr as i64, yb as i64 - ya as i64, -(b.rows as i32), sc, b.scale);
+        Ok(true)
+    }
+
     fn gemvq2_silu(&self, a: &GpuTensor, b: &GpuTensor, x: u64, xq: u64, ya: u64, yb: u64, sc: f32) -> anyhow::Result<bool> {
         // The fused silu keeps hc_silu's bits only for a matrix of scale 1 (y * 1 * sc == y * sc).
         // Fork F4: the quantized GEMV (gemv_q8_0 for Qwen4's hc_*_down) takes the same xq = 1 flag.
