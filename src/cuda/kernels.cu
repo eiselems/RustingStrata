@@ -2545,6 +2545,57 @@ extern "C" __global__ void argmax_rows(const int2* part, int n, int* out) {
     if (threadIdx.x == 0) out[blockIdx.x] = bi;
 }
 
+// ---- Fork H1: top-64 of a logits row on the GPU, so sampling reads 64 candidates instead of the vocabulary ----
+// Order: larger value first, then smaller index (ops::Sampler::cands's order); NaN and +-inf count as -inf (cands drops
+// non-finite logits). Bitonic sort of TOPK_N (value, index) pairs in shared memory, 256 threads.
+#define TOPK_N 4096
+#define TOPK_K 64
+__device__ __forceinline__ bool topk_before(float av, int ai, float bv, int bi) { return av > bv || (av == bv && ai < bi); }
+__device__ void topk_sort(float* sv, int* si) {
+    for (int k = 2; k <= TOPK_N; k <<= 1)
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int t = threadIdx.x; t < TOPK_N; t += blockDim.x) {
+                int u = t ^ j;
+                if (u > t) {
+                    bool desc = (t & k) == 0;
+                    bool sw = desc ? topk_before(sv[u], si[u], sv[t], si[t]) : topk_before(sv[t], si[t], sv[u], si[u]);
+                    if (sw) { float fv = sv[t]; sv[t] = sv[u]; sv[u] = fv; int fi = si[t]; si[t] = si[u]; si[u] = fi; }
+                }
+            }
+            __syncthreads();
+        }
+}
+// grid = (parts, rows), block = 256; part p of row r covers ceil(n / parts) <= TOPK_N logits. Writes its top TOPK_K
+// to pv / pi[(r * parts + p) * TOPK_K ..].
+extern "C" __global__ void topk_part(const float* x, int n, float* pv, int* pi) {
+    __shared__ float sv[TOPK_N]; __shared__ int si[TOPK_N];
+    int parts = gridDim.x, len = (n + parts - 1) / parts, lo = blockIdx.x * len, hi = min(n, lo + len);
+    const float* xr = x + (size_t)blockIdx.y * n;
+    for (int t = threadIdx.x; t < TOPK_N; t += blockDim.x) {
+        int i = lo + t;
+        float v = i < hi ? xr[i] : __int_as_float(0xff800000);
+        sv[t] = isfinite(v) ? v : __int_as_float(0xff800000); si[t] = i < hi ? i : 0x7fffffff;
+    }
+    __syncthreads();
+    topk_sort(sv, si);
+    size_t o = ((size_t)blockIdx.y * parts + blockIdx.x) * TOPK_K;
+    for (int t = threadIdx.x; t < TOPK_K; t += blockDim.x) { pv[o + t] = sv[t]; pi[o + t] = si[t]; }
+}
+// grid = rows, block = 256: the parts' candidates (parts * TOPK_K <= TOPK_N) of row r -> its top TOPK_K at
+// out[r * 2 * TOPK_K ..]: TOPK_K values, then TOPK_K indices (as int bits).
+extern "C" __global__ void topk_merge(const float* pv, const int* pi, int parts, float* out) {
+    __shared__ float sv[TOPK_N]; __shared__ int si[TOPK_N];
+    int m = parts * TOPK_K;
+    size_t o = (size_t)blockIdx.x * m;
+    for (int t = threadIdx.x; t < TOPK_N; t += blockDim.x) {
+        sv[t] = t < m ? pv[o + t] : __int_as_float(0xff800000); si[t] = t < m ? pi[o + t] : 0x7fffffff;
+    }
+    __syncthreads();
+    topk_sort(sv, si);
+    float* orow = out + (size_t)blockIdx.x * 2 * TOPK_K;
+    for (int t = threadIdx.x; t < TOPK_K; t += blockDim.x) { orow[t] = sv[t]; ((int*)orow)[TOPK_K + t] = si[t]; }
+}
+
 // grid = rows, in place. Row r is vector r % per of token r / per (tokens `stride` floats apart).
 extern "C" __global__ void l2_norm(float* x, int n, int per, int stride, float eps) {
     float* xr = x + (size_t)(blockIdx.x / per) * stride + (size_t)(blockIdx.x % per) * n;
@@ -5231,7 +5282,7 @@ __device__ void ink_attn_prefill_kp_t(const float* q, const float* r, const floa
                     b += rs[qh + j][c] * bv.x + rs[qh + j][c + 1] * bv.y + rs[qh + j][c + 2] * bv.z + rs[qh + j][c + 3] * bv.w;
                 }
             }
-            const float logit = valid ? sd + b - sk[j] : -INFINITY;
+            const float logit = valid ? sd + b - sk[j] : __int_as_float(0xff800000);
             const float mn = fmaxf(m[j], ink_warp_max(logit));
             const float cc = expf(m[j] - mn);
             const float p = valid ? expf(logit - mn) : 0.f;
@@ -5415,7 +5466,7 @@ extern "C" __global__ void __launch_bounds__(192) ink_attn_prefill_128_tc(
                     s[n][e] = s[n][e] + b - sk[i];
                     mx[i] = fmaxf(mx[i], s[n][e]);
                 } else {
-                    s[n][e] = -INFINITY;
+                    s[n][e] = __int_as_float(0xff800000);
                 }
             }
         float c[2];
@@ -5589,7 +5640,7 @@ __device__ void attn_decode_llama(const float* q, const u16* kc, const u16* vc, 
     __shared__ float ss[G][32];
     for (int i = threadIdx.x; i < G * HD; i += blockDim.x) sqh[i] = rh(q[h0 * HD + i]);
     float acc[G][R], m[G], l[G];
-    for (int i = 0; i < G; i++) { m[i] = -INFINITY; l[i] = 0.0f; for (int r = 0; r < R; r++) acc[i][r] = 0.0f; }
+    for (int i = 0; i < G; i++) { m[i] = __int_as_float(0xff800000); l[i] = 0.0f; for (int r = 0; r < R; r++) acc[i][r] = 0.0f; }
     __syncthreads();
     for (int t0 = p0; t0 < p1; t0 += 32) {
         int n = min(32, p1 - t0);
@@ -5653,7 +5704,7 @@ __device__ void attn_decode_t(const float* q, const u16* kc, const u16* vc, floa
     if (p0 >= n_pos) {  // empty split
         for (int i = 0; i < G; i++)
             for (int d = threadIdx.x; d < hd + 2; d += blockDim.x)
-                part[((size_t)(bx * G + i) * ns + blockIdx.y) * (hd + 2) + d] = d == hd ? -INFINITY : 0.0f;
+                part[((size_t)(bx * G + i) * ns + blockIdx.y) * (hd + 2) + d] = d == hd ? __int_as_float(0xff800000) : 0.0f;
         return;
     }
     extern __shared__ float sq[];  // G * hd query values, then nw * hd warp partials; with CP the K/V chunks at 8 * hd
@@ -5676,7 +5727,7 @@ __device__ void attn_decode_t(const float* q, const u16* kc, const u16* vc, floa
     }
     __syncthreads();
 #endif
-    float acc[G][PER], m = -INFINITY, l = 0.0f;  // m, l: running max and sum of head w (warps w < G)
+    float acc[G][PER], m = __int_as_float(0xff800000), l = 0.0f;  // m, l: running max and sum of head w (warps w < G)
 #pragma unroll
     for (int i = 0; i < G; i++)
         for (int d = 0; d < PER; d++) acc[i][d] = 0.0f;
@@ -5742,7 +5793,7 @@ __device__ void attn_decode_t(const float* q, const u16* kc, const u16* vc, floa
             constexpr int L = 32 / (J * G);  // lanes holding each score
             float s = warp_sum_scatter<J * G>(p);
             int k = lane / L, j = k / G;
-            if (lane % L == 0) ss[k % G][w * J + j] = c0 + w * J + j < p1 ? s * scale : -INFINITY;
+            if (lane % L == 0) ss[k % G][w * J + j] = c0 + w * J + j < p1 ? s * scale : __int_as_float(0xff800000);
         }
         __syncthreads();
         if (w < G) {  // the chunk holds at least one position, so mn is finite
@@ -5873,7 +5924,7 @@ extern "C" __global__ void attn_merge(const float* part, const float* qg, float*
 #endif
     if (threadIdx.x < ns) ws[threadIdx.x] = pp[threadIdx.x * (hd + 2) + hd];
     __syncthreads();
-    float M = -INFINITY, L = 0.0f;
+    float M = __int_as_float(0xff800000), L = 0.0f;
     for (int s = 0; s < ns; s++) M = fmaxf(M, ws[s]);
     if (sink) M = fmaxf(M, sink[h]);
     __syncthreads();
@@ -5932,12 +5983,12 @@ extern "C" __global__ void attn_merge(const float* part, const float* qg, float*
 __device__ void topk_warp(const float* p, int n, int k, float extra_scale, int lane, int& id, float& w, int sigmoid) {
     float v[TOPK_R];
 #pragma unroll
-    for (int r = 0; r < TOPK_R; r++) { int i = lane + 32 * r; v[r] = i < n ? p[i] : -INFINITY; }
+    for (int r = 0; r < TOPK_R; r++) { int i = lane + 32 * r; v[r] = i < n ? p[i] : __int_as_float(0xff800000); }
     if (sigmoid) {
 #pragma unroll
         for (int r = 0; r < TOPK_R; r++) v[r] = 1.0f / (1.0f + expf(-v[r]));
     } else {
-        float m = -INFINITY;
+        float m = __int_as_float(0xff800000);
 #pragma unroll
         for (int r = 0; r < TOPK_R; r++) m = fmaxf(m, v[r]);
         m = warp_max(m);
@@ -6163,7 +6214,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
     }
     int last = pos0 + min(q0 + FA_BQ, T) - 1;  // last key any query of the tile sees
     int qp[2] = {pos0 + q0 + warp * 16 + g, pos0 + q0 + warp * 16 + g + 8};
-    float o[HD / 8][4] = {}, m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
+    float o[HD / 8][4] = {}, m[2] = {__int_as_float(0xff800000), __int_as_float(0xff800000)}, l[2] = {0.0f, 0.0f};
 #if V_MODE >= 4
     float invr[2] = {1.f, 1.f};
 #endif
@@ -6172,7 +6223,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
     // &o[0][0][j * HD / 4 + grp * 8 + i]: the lane owns 4 rows (query half j, p2), so m and l need four entries each;
     // the m16n8k16 m / l above are dead here.
     float (&o2)[2][HD / 32][8] = reinterpret_cast<float (&)[2][HD / 32][8]>(o);
-    float mT[2][2] = {{-INFINITY, -INFINITY}, {-INFINITY, -INFINITY}}, lT[2][2] = {};
+    float mT[2][2] = {{__int_as_float(0xff800000), __int_as_float(0xff800000)}, {__int_as_float(0xff800000), __int_as_float(0xff800000)}}, lT[2][2] = {};
 #endif
     constexpr int N = FA_BKL * HD / 8 / 128;
 #if K_MODE == 0 && V_MODE == 0
@@ -6357,14 +6408,14 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
                         for (int e = 0; e < 2; e++) {
                             float& v = s2[kg][j][4 * p4 + 2 * p2 + e];
                             int key = k0 + 8 * (4 * kg + c) + (t4 & 2) + 4 * p4 + e;
-                            if (key > qp2[j][p2] || (win > 0 && key + win <= qp2[j][p2]) || !((vis2[j][p2] >> ((key - k0) >> 2)) & 1)) v = -INFINITY;
+                            if (key > qp2[j][p2] || (win > 0 && key + win <= qp2[j][p2]) || !((vis2[j][p2] >> ((key - k0) >> 2)) & 1)) v = __int_as_float(0xff800000);
                             mx = fmaxf(mx, v);
                         }
                 mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 2));
                 mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 4));
                 mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 8));
                 // mx is -inf while a QSA mask has hidden every key so far (key 0 is visible without one).
-                ms2[j][p2] = mx == -INFINITY ? 0.0f : mx;
+                ms2[j][p2] = mx == __int_as_float(0xff800000) ? 0.0f : mx;
                 keep[j][p2] = expf(mT[j][p2] - ms2[j][p2]);
                 mT[j][p2] = mx;
                 lT[j][p2] *= keep[j][p2];
@@ -6401,7 +6452,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
         for (int nt = 0; nt < FA_BKL / 8; nt++)
             for (int e = 0; e < 4; e++) {
                 int key = k0 + nt * 8 + 2 * t4 + (e & 1), r = e >> 1;
-                if (key > qp[r] || (win > 0 && key + win <= qp[r]) || !((vis[r] >> ((key - k0) >> 2)) & 1)) s[nt][e] = -INFINITY;
+                if (key > qp[r] || (win > 0 && key + win <= qp[r]) || !((vis[r] >> ((key - k0) >> 2)) & 1)) s[nt][e] = __int_as_float(0xff800000);
                 mx[r] = fmaxf(mx[r], s[nt][e]);
             }
         float c[2], ms[2];
@@ -6409,7 +6460,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
             mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffff, mx[r], 1));
             mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffff, mx[r], 2));
             // mx is -inf while a QSA mask has hidden every key so far (key 0 is visible without one).
-            ms[r] = mx[r] == -INFINITY ? 0.0f : mx[r];
+            ms[r] = mx[r] == __int_as_float(0xff800000) ? 0.0f : mx[r];
             c[r] = expf(m[r] - ms[r]);
             m[r] = mx[r];
             l[r] *= c[r];
@@ -6581,10 +6632,10 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
                 if (row >= T) continue;
                 float* orow = out + (size_t)row * nh * HD + h * HD;
                 const float* gate = qg ? qg + (size_t)row * nh * 2 * HD + h * 2 * HD + HD : nullptr;
-                float sk = sink ? sink[h] : -INFINITY;
+                float sk = sink ? sink[h] : __int_as_float(0xff800000);
                 float M = fmaxf(mT[j][p2], sk);
-                float sc = mT[j][p2] == -INFINITY ? 0.0f : expf(mT[j][p2] - M);
-                float den = lT[j][p2] * sc + (sk == -INFINITY ? 0.0f : expf(sk - M));
+                float sc = mT[j][p2] == __int_as_float(0xff800000) ? 0.0f : expf(mT[j][p2] - M);
+                float den = lT[j][p2] * sc + (sk == __int_as_float(0xff800000) ? 0.0f : expf(sk - M));
                 float inv = den > 0.0f ? sc / den : 0.0f;
 #pragma unroll
                 for (int p4 = 0; p4 < 2; p4++)
@@ -6605,10 +6656,10 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
         if (t >= T) continue;
         float* orow = out + (size_t)t * nh * HD + h * HD;
         const float* gate = qg ? qg + (size_t)t * nh * 2 * HD + h * 2 * HD + HD : nullptr;
-        float sk = sink ? sink[h] : -INFINITY;
+        float sk = sink ? sink[h] : __int_as_float(0xff800000);
         float M = fmaxf(m[r], sk);
-        float sc = m[r] == -INFINITY ? 0.0f : expf(m[r] - M);
-        float den = l[r] * sc + (sk == -INFINITY ? 0.0f : expf(sk - M));
+        float sc = m[r] == __int_as_float(0xff800000) ? 0.0f : expf(m[r] - M);
+        float den = l[r] * sc + (sk == __int_as_float(0xff800000) ? 0.0f : expf(sk - M));
         float inv = den > 0.0f ? sc / den : 0.0f;
 #if V_MODE >= 4
         invr[r] = inv;  // store after each 128-value group is rotated below
@@ -6682,7 +6733,7 @@ __device__ void attn_prefill_llama(const float* q, const u16* kc, const u16* vc,
         int p = step[0] + t;
         __syncthreads();
         for (int d = tid; d < HD; d += 128) sq[d] = q[(size_t)t * nh * HD + h * HD + d];
-        float acc[R] = {}, m = -INFINITY, l = 0.0f;
+        float acc[R] = {}, m = __int_as_float(0xff800000), l = 0.0f;
         for (int k0 = 0; k0 <= p; k0 += 32) {
             int n = min(32, p + 1 - k0);
             __syncthreads();
@@ -6691,12 +6742,12 @@ __device__ void attn_prefill_llama(const float* q, const u16* kc, const u16* vc,
                 float s = 0.0f;
                 for (int d = lane; d < HD; d += 32) s += sq[d] * h2f(kr[d]);
                 s = warp_sum(s);
-                if (lane == 0) sc[j] = (qm && !qsa_bit(qm, mw, t, k0 + j)) || (win > 0 && k0 + j + win <= p) ? -INFINITY : s * scale;
+                if (lane == 0) sc[j] = (qm && !qsa_bit(qm, mw, t, k0 + j)) || (win > 0 && k0 + j + win <= p) ? __int_as_float(0xff800000) : s * scale;
             }
             __syncthreads();
             float mn = m;
             for (int j = 0; j < n; j++) mn = fmaxf(mn, sc[j]);
-            if (mn == -INFINITY) continue;  // every key so far hidden by the QSA mask
+            if (mn == __int_as_float(0xff800000)) continue;  // every key so far hidden by the QSA mask
             float cs = expf(m - mn);
             l *= cs;
             for (int r = 0; r < R; r++) acc[r] *= cs;
@@ -6709,10 +6760,10 @@ __device__ void attn_prefill_llama(const float* q, const u16* kc, const u16* vc,
             m = mn;
         }
         const float* gate = qg ? qg + (size_t)t * nh * 2 * HD + h * 2 * HD + HD : nullptr;
-        float sk = sink ? sink[h] : -INFINITY;
+        float sk = sink ? sink[h] : __int_as_float(0xff800000);
         float M = fmaxf(m, sk);
-        float sc = m == -INFINITY ? 0.0f : expf(m - M);
-        float den = l * sc + (sk == -INFINITY ? 0.0f : expf(sk - M));
+        float sc = m == __int_as_float(0xff800000) ? 0.0f : expf(m - M);
+        float den = l * sc + (sk == __int_as_float(0xff800000) ? 0.0f : expf(sk - M));
         float inv = den > 0.0f ? sc / den : 0.0f;
         for (int r = 0; r < R; r++) {
             int d = tid + 128 * r;

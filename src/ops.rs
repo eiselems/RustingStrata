@@ -299,6 +299,45 @@ impl Sampler {
         Ok(Some(x))
     }
 
+    /// Fork H1: whether `pick` / `accept` need no more of a row than its 64 largest logits: sampling (temp > 0) with
+    /// 0 < top_k <= 63 and no penalty, logit bias or grammar.
+    pub fn sparse_ok(&self) -> bool {
+        self.temp > 0.0 && self.top_k > 0 && self.top_k < 64 && self.limit.is_none() && self.dry_mult <= 0.0
+            && (self.repeat == 1.0 && self.presence == 0.0 && self.frequency == 0.0 || self.last_n == 0)
+    }
+
+    /// `cands` of a row, for the H1 check.
+    pub fn cands_of(&self, logits: &[f32]) -> Vec<(usize, f32)> { self.cands(logits) }
+
+    /// Fork H1: `cands` from a row's largest logits `top` ((index, logit), at least top_k of them, as `verify_topk`
+    /// gives): the same candidates and weights as `cands` of the whole row.
+    pub fn cands_sparse(&self, top: &[(usize, f32)]) -> Vec<(usize, f32)> {
+        let m = top.iter().fold(f32::NEG_INFINITY, |a, x| a.max(x.1));
+        let lo = m - 21.0 * self.temp;
+        let c: Vec<(usize, f32)> = top.iter().filter(|x| x.1 >= lo)
+            .map(|&(i, l)| (i, (l - m) / self.temp)).filter(|x| x.1 > -20.0).map(|(i, x)| (i, x.exp())).collect();
+        self.trim(c)
+    }
+
+    /// Fork H1: `pick` from a row's top 64 (`sparse_ok`).
+    pub fn pick_sparse(&mut self, top: &[(usize, f32)]) -> anyhow::Result<usize> {
+        let c = self.cands_sparse(top);
+        let i = self.draw(&c)?;
+        self.note(i);
+        Ok(i)
+    }
+
+    /// Fork H1: `accept` from a row's top 64 (`sparse_ok`).
+    pub fn accept_sparse(&mut self, top: &[(usize, f32)], d: usize) -> anyhow::Result<Option<usize>> {
+        let c = self.cands_sparse(top);
+        anyhow::ensure!(!c.is_empty(), NON_FINITE);
+        let q = c.iter().find(|x| x.0 == d).map_or(0.0, |x| x.1);
+        if self.rand() * c.iter().map(|x| x.1).sum::<f32>() < q { self.note(d); return Ok(None); }
+        let x = self.draw(&c.into_iter().filter(|x| x.0 != d).collect::<Vec<_>>())?;
+        self.note(x);
+        Ok(Some(x))
+    }
+
     /// The tokens `pick` draws from, with their weights (exp of the scaled logit, not normalized), most likely first.
     fn cands(&self, logits: &[f32]) -> Vec<(usize, f32)> {
         // The max in 16 lanes, which vectorizes (a scan with `total_cmp` does not): 0.3 ms per token less on a
@@ -309,8 +348,13 @@ impl Sampler {
             .into_iter().fold(tail, f32::max);
         let lo = m - 21.0 * self.temp;
         // Tokens below e^-20 of the best one are dropped first so only a few are sorted, not the whole vocabulary.
-        let mut c: Vec<(usize, f32)> = logits.iter().enumerate().filter(|x| *x.1 >= lo)
+        let c: Vec<(usize, f32)> = logits.iter().enumerate().filter(|x| *x.1 >= lo)
             .map(|(i, &l)| (i, (l - m) / self.temp)).filter(|x| x.1 > -20.0).map(|(i, x)| (i, x.exp())).collect();
+        self.trim(c)
+    }
+
+    /// `cands` after the weights: top_k, the order, top_p, min_p.
+    fn trim(&self, mut c: Vec<(usize, f32)>) -> Vec<(usize, f32)> {
         // Fork: with top_k, select the k best first (the same set, as the order is total) and sort only those: at
         // temp 1 thousands of tokens pass the e^-20 cut, and sorting them all took most of the pick.
         let ord = |a: &(usize, f32), b: &(usize, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
@@ -358,6 +402,30 @@ impl Sampler {
 
 #[cfg(test)]
 mod tests {
+    /// Fork H1: the candidates from a row's top 64 equal those from the whole row.
+    #[test]
+    fn cands_sparse_matches_cands() {
+        let n = 248_320;
+        let mut st = 0x9E3779B97F4A7C15u64;
+        let mut r = || { st ^= st << 13; st ^= st >> 7; st ^= st << 17; (st >> 40) as f32 / (1u64 << 24) as f32 };
+        for case in 0..24 {
+            let mut l: Vec<f32> = (0..n).map(|_| r() * 8.0 - 4.0).collect();
+            for k in 0..40 { l[(k * 6151 + case * 97) % n] = 10.0 + r() * 6.0; }
+            if case % 3 == 0 { l[1234] = l[5678]; l[777] = f32::NAN; }
+            let mut idx: Vec<usize> = (0..n).collect();
+            let key = |i: usize| if l[i].is_finite() { l[i] } else { f32::NEG_INFINITY };
+            idx.sort_by(|&a, &b| key(b).total_cmp(&key(a)).then(a.cmp(&b)));
+            let top: Vec<(usize, f32)> = idx[..64].iter().map(|&i| (i, key(i))).collect();
+            let mut s = Sampler::greedy();
+            s.temp = [0.6, 1.0, 1.3][case % 3];
+            s.top_k = [20, 40, 63, 1][case % 4];
+            s.top_p = [0.95, 1.0, 0.8][(case / 3) % 3];
+            s.min_p = if case % 5 == 0 { 0.05 } else { 0.0 };
+            assert!(s.sparse_ok());
+            assert_eq!(s.cands_of(&l), s.cands_sparse(&top), "case {case}");
+        }
+    }
+
     use super::*;
 
     #[test]

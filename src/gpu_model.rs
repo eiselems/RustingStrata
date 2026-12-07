@@ -1143,6 +1143,8 @@ impl<'a> GpuModel<'a> {
             ("shy", c.n_embd), ("sg", 1), ("wh", ke), ("attp", c.n_head * ATT_SPLITS * (c.head_dim + 2)),
             ("ffq", ff * 9 / 32), ("shq", c.n_ff_shexp * 9 / 32), ("attq", att_dim * 9 / 32),
             ("oq", c.ssm_d_inner * 9 / 32),
+            // Fork H1: GPU top-64 per verified row (`verify_topk`): parts' candidates, then the 64 values + ids.
+            ("tkp", 2 * 64 * 64), ("tko", 2 * 64),
         ];
         if qsa_on { sizes.extend([("ik", QSA_D), ("iq", QSA_H * QSA_D), ("iqn", QSA_H * QSA_D)]); }
         if c.hc_n > 0 {
@@ -1836,6 +1838,43 @@ impl<'a> GpuModel<'a> {
         if t.finish(tokens.len(), gq_min(self.pos, tokens.len()), None)? { logits = t.gpu.get::<f32>(&t.logits, 0, tokens.len() * nvoc)?; }
         self.after_forward(tokens.len())?;
         Ok(logits.chunks(nvoc).map(|c| c.to_vec()).collect())
+    }
+
+    /// Fork H1 check (STRATA_TOPK_CHECK): the logits are still on the device; the sampler's candidates from the
+    /// top 64 must equal those from the whole rows.
+    fn topk_check(&self, toks: &[u32], l: &[Vec<(usize, f32)>], smp: &crate::ops::Sampler) -> anyhow::Result<()> {
+        let t = self.tail();
+        let nvoc = self.m.cfg.n_vocab;
+        let full = t.gpu.get::<f32>(&t.logits, 0, toks.len() * nvoc)?;
+        for (r, (row, top)) in full.chunks(nvoc).zip(l).enumerate() {
+            let (a, b) = (smp.cands_of(row), smp.cands_sparse(top));
+            if a != b { crate::say!("GPU top-k MISMATCH row {r}: full {:?} vs top-64 {:?}", &a[..a.len().min(5)], &b[..b.len().min(5)]); }
+        }
+        Ok(())
+    }
+
+    /// Fork H1: `verify` that returns, per token, the 64 largest logits (index, logit; larger first, then smaller
+    /// index) instead of the whole vocabulary: a 512-byte read instead of 1 MB, for a sampler that needs no more
+    /// (`Sampler::sparse_ok`). None when the backend has no GPU top-k (the forward then still ran: call `logits_rows`).
+    pub fn verify_topk(&mut self, tokens: &[u32]) -> anyhow::Result<Result<Vec<Vec<(usize, f32)>>, Vec<Vec<f32>>>> {
+        let (nt, nvoc) = (tokens.len(), self.m.cfg.n_vocab);
+        self.verify_run(tokens)?;
+        let t = self.tail();
+        let g = &t.gpu;
+        let (part, out) = (t.bufs["tkp"].addr(), t.bufs["tko"].addr());
+        let read = || -> anyhow::Result<Option<Vec<Vec<(usize, f32)>>>> {
+            if !g.topk_rows(t.logits.addr(), nvoc, nt, part, out)? { return Ok(None); }
+            let o = g.get::<f32>(&t.bufs["tko"], 0, nt * 128)?;
+            Ok(Some(o.chunks(128).map(|r| (0..64).map(|i| (r[64 + i].to_bits() as usize, r[i])).collect()).collect()))
+        };
+        let mut r = read()?;
+        let full = r.is_none();
+        let mut logits = if full { g.get::<f32>(&t.logits, 0, nt * nvoc)? } else { vec![] };
+        if t.finish(nt, gq_min(self.pos, nt), None)? {
+            if full { logits = g.get::<f32>(&t.logits, 0, nt * nvoc)?; } else { r = read()?; }
+        }
+        self.after_forward(nt)?;
+        Ok(match r { Some(r) => Ok(r), None => Err(logits.chunks(nvoc).map(|c| c.to_vec()).collect()) })
     }
 
     /// `verify` for greedy speculation: `keep` gets the argmax of every row; returns its row n and that row's argmax.
@@ -3177,6 +3216,26 @@ impl<'a> GpuModel<'a> {
         let start = self.pos;
         let (n, next) = if smp.temp <= 0.0 {
             self.verify_greedy(&toks, |am| (0..k_eff).take_while(|&i| am[i] == toks[i + 1]).count())?
+        } else if smp.sparse_ok() {
+            // Fork H1: the sampler needs only the top 64 of each row (top_k <= 63, no penalty, bias or grammar).
+            let check = std::env::var_os("STRATA_TOPK_CHECK").is_some();
+            match self.verify_topk(&toks)? {
+                Ok(l) => {
+                    if check { self.topk_check(&toks, &l, smp)?; }
+                    let mut n = 0;
+                    loop {
+                        if n == k_eff { break (n, smp.pick_sparse(&l[n])? as u32); }
+                        match smp.accept_sparse(&l[n], toks[n + 1] as usize)? { None => n += 1, Some(x) => break (n, x as u32) }
+                    }
+                }
+                Err(l) => {
+                    let mut n = 0;
+                    loop {
+                        if n == k_eff { break (n, smp.pick(&l[n])? as u32); }
+                        match smp.accept(&l[n], toks[n + 1] as usize)? { None => n += 1, Some(x) => break (n, x as u32) }
+                    }
+                }
+            }
         } else {
             let l = self.verify(&toks)?;
             let mut n = 0;
