@@ -977,6 +977,14 @@ impl GpuModel<'_> {
                     // The draft head's prompt rows only fill its KV: nothing reads its attention, FFN or output
                     // rows (row 0 of `x` took the last hidden state above). STRATA_MTP_FILL_FULL=1 runs them (A/B).
                     if il == c.n_layer && qsa.is_none() && !*MTP_FILL_FULL { g.kick()?; continue; }
+                    // Fork M1: a draft head with its own indexer (MTP_QSA) also needs its pooled keys of the prompt:
+                    // project and pool them (region c is free after kv_store), and skip the rest as above.
+                    if il == c.n_layer && !*MTP_FILL_FULL && let (Some(a), Some(b)) = (qsa, &self.qsa) {
+                        g.gemm_dense(&a.kp, t, h, ne, at(l.c), super::QSA_D, 0)?;
+                        g.qsa_pool(at(l.c), b.ring[self.cur].addr() + a.ring, a.pool[self.cur].addr(), a.kn.ptr, step, t, c.n_rot, c.rope_base, eps)?;
+                        g.kick()?;
+                        continue;
+                    }
                     // QSA: region c (free after kv_store) holds the raw indexer keys, raw queries and normed queries.
                     // Under `gather` the QSA rows are prefill's own cell lists instead of a block mask (same binary,
                     // the mask path as the default A/B side).

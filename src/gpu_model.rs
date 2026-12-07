@@ -123,6 +123,10 @@ const QSA_POOL: usize = 4;
 const QSA_D: usize = 128;
 const QSA_H: usize = 4;
 const QSA_RING: usize = 32 * QSA_D;
+/// Fork M1: the MTP draft head attends with its own QSA indexer (Qwen4 ships `blk.N.indexer.*` for the head layer, so
+/// it was trained sparse); `STRATA_MTP_QSA=0` attends to every position. RTX 3070, q128 bench, 2 rounds each: decode
+/// 64K +3.2 %, 120K +4.3 % (drafts read ~8K positions, acceptance ~1 point higher); prefill and output unchanged.
+static MTP_QSA: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("STRATA_MTP_QSA").map_or(true, |v| v != "0"));
 /// Query rows per `qsa_select` launch in prefill (score rows).
 const QSA_ROWS: usize = 64;
 /// Prompt length from which prefill attends the QSA rows with the gather kernel (`attn_prefill_gather`) instead of the
@@ -927,7 +931,8 @@ impl<'a> GpuModel<'a> {
                     sink: if c.attn_sinks { Some(lt(il, "attn_sinks.weight")?) } else { None },
                     kc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words(kv0 * kv) * 2)).collect::<anyhow::Result<_>>()?,
                     vc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words_v(kv0 * kv) * 2)).collect::<anyhow::Result<_>>()?,
-                    qsa: if qsa_on && il < c.n_layer && m.w.layer(il, "indexer.k_proj.weight").is_ok() {
+                    // Fork M1: (default, STRATA_MTP_QSA=0 off) also gives the draft head (layer n_layer) its own indexer, as it was trained.
+                    qsa: if qsa_on && (il < c.n_layer || il == c.n_layer && *MTP_QSA) && m.w.layer(il, "indexer.k_proj.weight").is_ok() {
                         Some(Qsa {
                             kp: lt(il, "indexer.k_proj.weight")?, qp: lt(il, "indexer.q_proj.weight")?,
                             kn: lt(il, "indexer.k_norm.weight")?, qn: lt(il, "indexer.q_norm.weight")?,
@@ -1272,7 +1277,8 @@ impl<'a> GpuModel<'a> {
             // Decode reads cell-list rows 0 .. TMAX; a prefill chunk (STRATA_QSA_GATHER) writes one row a token, so the
             // buffer covers the larger of the two and decode's addressing is unchanged.
             let sel_rows = TMAX.max(pf.as_ref().map_or(0, |p| p.chunk));
-            let per = |_| gpu.zeros::<f32>(c.n_layer * QSA_RING);
+            // One ring row a layer, and one for the draft head (`MTP_QSA`).
+            let per = |_| gpu.zeros::<f32>((c.n_layer + 1) * QSA_RING);
             Some(QsaBufs { ring: (0..ns).map(per).collect::<anyhow::Result<_>>()?, saved: (0..ns).map(per).collect::<anyhow::Result<_>>()?, score: gpu.zeros::<f32>(QSA_ROWS.max(TMAX) * nbs)?,
                            sel: gpu.zeros::<i32>(sel_rows * sst)?, mask: gpu.zeros::<u32>((rows * mw).max(1))?, top, nbs, sst, mw })
         } else { None };
