@@ -326,6 +326,8 @@ pub trait Backend: Send {
     /// `gemvq2` of one token and then `hc_silu(ya, sc, a.rows)`, in one launch where the backend can (false: nothing
     /// was run, the caller runs the two).
     fn gemvq2_silu(&self, _a: &GpuTensor, _b: &GpuTensor, _x: u64, _xq: u64, _ya: u64, _yb: u64, _sc: f32) -> anyhow::Result<bool> { Ok(false) }
+    /// Fork: `gemvq2_silu` for 2..4 tokens (x rows `xs` apart; y rows a.rows and b.rows apart).
+    fn gemvq2n_silu(&self, _a: &GpuTensor, _b: &GpuTensor, _x: u64, _xs: usize, _xq: u64, _ya: u64, _yb: u64, _nt: usize, _sc: f32) -> anyhow::Result<bool> { Ok(false) }
     fn gemvq2(&self, a: &GpuTensor, b: &GpuTensor, x: u64, x_stride: usize, xq: u64, ya: u64, yb: u64, nt: usize) -> anyhow::Result<()> {
         self.gemvq(a, x, x_stride, xq, ya, a.rows, nt)?;
         self.gemvq(b, x, x_stride, xq, yb, b.rows, nt)

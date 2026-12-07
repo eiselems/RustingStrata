@@ -2898,7 +2898,7 @@ impl<'a> GpuModel<'a> {
         // Fork F5: one token, a quantized down matrix: the fused write + norm also quantizes xn once for the down
         // GEMV pair, which otherwise quantizes it in each of its blocks.
         let xq = match (&pre, &hr.inject) {
-            (Some(_), Some(inj)) if nt == 1 && !a.gemm && a.xnq != 0 && !hr.down.ty.float_x() && hr.down.ty == inj.ty => a.xnq,
+            (Some(_), Some(inj)) if nt <= 4 && !a.gemm && a.xnq != 0 && !hr.down.ty.float_x() && hr.down.ty == inj.ty => a.xnq,
             _ => 0,
         };
         match pre {
@@ -2912,6 +2912,7 @@ impl<'a> GpuModel<'a> {
                 g.gemm_dense(inj, nt, a.xn, d, a.inj, hc, 0)?;
             }
             Some(inj) if nt == 1 && g.gemvq2_silu(&hr.down, inj, a.xn, xq, a.lo, a.inj, 1.0 / hc as f32)? => silu_done = true,
+            Some(inj) if nt > 1 && g.gemvq2n_silu(&hr.down, inj, a.xn, d, xq, a.lo, a.inj, nt, 1.0 / hc as f32)? => silu_done = true,
             Some(inj) => g.gemvq2(&hr.down, inj, a.xn, d, xq, a.lo, a.inj, nt)?,
             None => self.hmv(a, &hr.down, a.xn, d, a.lo, c.hc_rank, nt)?,
         }
