@@ -95,7 +95,7 @@ pub fn gpu_weight_types(g: &crate::gguf::Gguf) -> Vec<GgmlType> {
 /// Scratch rows for `hc_read` and `ple`: the decode buffers (`GpuModel::hc_at`) or the prefill slab, where `gemm`
 /// runs their matrices as dense GEMMs over the chunk. `hq` 0: no int8 copy of h.
 #[derive(Clone, Copy)]
-struct HcAt { xn: u64, lo: u64, hg: u64, inj: u64, h: u64, hq: u64, emb: u64, pk: u64, pq: u64, pg: u64, pn: u64, pv: u64, gemm: bool }
+struct HcAt { xn: u64, lo: u64, hg: u64, inj: u64, h: u64, hq: u64, emb: u64, pk: u64, pq: u64, pg: u64, pn: u64, pv: u64, gemm: bool, xnq: u64 }
 
 enum Mixer {
     Delta {
@@ -1186,7 +1186,7 @@ impl<'a> GpuModel<'a> {
         if qsa_on { sizes.extend([("ik", QSA_D), ("iq", QSA_H * QSA_D), ("iqn", QSA_H * QSA_D)]); }
         if c.hc_n > 0 {
             let d = c.hc_n * c.n_embd;
-            sizes.extend([("xn", d), ("lo", c.hc_rank), ("hg", d), ("inj", c.hc_n), ("mo", c.n_embd),
+            sizes.extend([("xn", d), ("xnq", d * 9 / 32), ("lo", c.hc_rank), ("hg", d), ("inj", c.hc_n), ("mo", c.n_embd),
                           ("pk", d), ("pq", d), ("pg", d), ("pn", d), ("pv", c.n_embd), ("emb", c.n_embd)]);
         } else if c.mhc_streams > 0 {
             let d = c.mhc_streams * c.n_embd;
@@ -2020,6 +2020,8 @@ impl<'a> GpuModel<'a> {
     fn pass(&mut self, nt: usize) -> anyhow::Result<()> {
         let t0 = std::time::Instant::now();
         self.run(nt)?;
+        // Fork F7: the expert copies of the last adapt, beside this forward.
+        if let Some(c) = self.cache.as_mut() { c.upload_swaps(self.m, &*self.gpu)?; }
         if self.next.is_none() { return Ok(()); }
         self.gpu.sync()?;
         let t1 = std::time::Instant::now();
@@ -2049,7 +2051,8 @@ impl<'a> GpuModel<'a> {
         self.gpu.put(&emb, &self.x, 0)?;
         if self.ple_ring.is_some() {
             self.ple_undo = (self.ple_prev, tokens.to_vec());
-            let pe: Vec<f32> = tokens.iter().flat_map(|&t| self.m.ple_embed(&mut self.ple_prev, t)).collect();
+            let ahead = tokens.len() <= 4;
+            let pe: Vec<f32> = tokens.iter().flat_map(|&t| self.m.ple_embed_ahead(&mut self.ple_prev, t, ahead)).collect();
             self.gpu.put(&pe, &self.bufs["emb"], 0)?;
         }
         self.note_short_tokens(tokens);
@@ -2059,12 +2062,18 @@ impl<'a> GpuModel<'a> {
     /// Run one token; returns logits over the vocabulary.
     pub fn step(&mut self, token: u32) -> anyhow::Result<Vec<f32>> {
         if self.pos >= self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
+        let prof = std::env::var_os("STRATA_VK_PROF").is_some();
+        let tk = prof.then(std::time::Instant::now);
         self.kv_room(1)?;
         self.dflash_commit_ctx()?;
-        let prof = std::env::var_os("STRATA_VK_PROF").is_some();
         let t0 = prof.then(std::time::Instant::now);
         let seq = self.begin_seq();
+        let ta = prof.then(std::time::Instant::now);
+        let emb = prof.then(|| self.m.embed(token));
+        let tb = prof.then(std::time::Instant::now);
+        drop(emb);
         self.put_embed(&[token])?;
+        let tc = prof.then(std::time::Instant::now);
         self.gpu.put(&[self.kv_row(self.pos) as i32, seq as i32], &self.step_buf, 0)?;
         self.gpu.put(&[self.pos as i32 + self.rope_offset, seq as i32], &self.rope_buf, 0)?;
         let t1 = prof.then(std::time::Instant::now);
@@ -2077,8 +2086,15 @@ impl<'a> GpuModel<'a> {
         self.after_forward(1)?;
         if let (Some(t0), Some(t1), Some(t2), Some(t3)) = (t0, t1, t2, t3) {
             let t4 = std::time::Instant::now();
-            crate::say!("step_prof pos={}: embed_htod={:.1}us pass_submit={:.1}us gpu_wait_dtoh={:.1}us after_experts={:.1}us total={:.1}us",
-                self.pos, (t1 - t0).as_secs_f64() * 1e6, (t2 - t1).as_secs_f64() * 1e6, (t3 - t2).as_secs_f64() * 1e6, (t4 - t3).as_secs_f64() * 1e6, (t4 - t0).as_secs_f64() * 1e6);
+            // Fork: outside = from the last step's return to this step's entry (sampling, server loop), kv = kv_need.
+            thread_local!(static LAST: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) });
+            let out = LAST.with(|l| l.get()).map_or(0.0, |l| (tk.unwrap() - l).as_secs_f64() * 1e6);
+            let (ta, tb, tc) = (ta.unwrap(), tb.unwrap(), tc.unwrap());
+            crate::say!("step_sub pos={}: begin={:.1}us embed_cpu={:.1}us put_embed={:.1}us puts={:.1}us", self.pos,
+                (ta - t0).as_secs_f64() * 1e6, (tb - ta).as_secs_f64() * 1e6, (tc - tb).as_secs_f64() * 1e6, (t1 - tc).as_secs_f64() * 1e6);
+            crate::say!("step_prof pos={}: outside={:.1}us kv={:.1}us embed_htod={:.1}us pass_submit={:.1}us gpu_wait_dtoh={:.1}us after_experts={:.1}us total={:.1}us",
+                self.pos, out, (t0 - tk.unwrap()).as_secs_f64() * 1e6, (t1 - t0).as_secs_f64() * 1e6, (t2 - t1).as_secs_f64() * 1e6, (t3 - t2).as_secs_f64() * 1e6, (t4 - t3).as_secs_f64() * 1e6, (t4 - t0).as_secs_f64() * 1e6);
+            LAST.with(|l| l.set(Some(std::time::Instant::now())));
         }
         Ok(logits)
     }
@@ -2864,7 +2880,8 @@ impl<'a> GpuModel<'a> {
 
     fn hc_at(&self) -> HcAt {
         let p = |n: &str| self.bufs.get(n).map_or(0, |b| b.addr());
-        HcAt { xn: p("xn"), lo: p("lo"), hg: p("hg"), inj: p("inj"), h: p("h"), hq: p("hq"), emb: p("emb"), pk: p("pk"), pq: p("pq"), pg: p("pg"), pn: p("pn"), pv: p("pv"), gemm: false }
+        HcAt { xn: p("xn"), lo: p("lo"), hg: p("hg"), inj: p("inj"), h: p("h"), hq: p("hq"), emb: p("emb"), pk: p("pk"), pq: p("pq"), pg: p("pg"), pn: p("pn"), pv: p("pv"), gemm: false,
+                xnq: if std::env::var("STRATA_HC_XNQ").map_or(true, |v| v != "0") { p("xnq") } else { 0 } }
     }
 
     /// y[t] = W x[t] for t < nt: GEMV, or a dense GEMM for `a.gemm`.
@@ -2878,8 +2895,14 @@ impl<'a> GpuModel<'a> {
     fn hc_read(&self, hr: &HcRead, r: u64, nt: usize, a: &HcAt, pre: Option<(u64, bool)>) -> anyhow::Result<()> {
         let (c, g) = (&self.m.cfg, &self.gpu);
         let (ne, hc, d) = (c.n_embd, c.hc_n, c.hc_n * c.n_embd);
+        // Fork F5: one token, a quantized down matrix: the fused write + norm also quantizes xn once for the down
+        // GEMV pair, which otherwise quantizes it in each of its blocks.
+        let xq = match (&pre, &hr.inject) {
+            (Some(_), Some(inj)) if nt == 1 && !a.gemm && a.xnq != 0 && !hr.down.ty.float_x() && hr.down.ty == inj.ty => a.xnq,
+            _ => 0,
+        };
         match pre {
-            Some((out, clear)) => g.hc_write_norm(r, out, a.inj, hr.norm.ptr, a.xn, ne, hc, nt, clear, c.eps, self.hc_cnt.as_ref().filter(|_| nt <= HC_CNT).map_or(0, |b| b.addr()))?,
+            Some((out, clear)) => g.hc_write_norm_q(r, out, a.inj, hr.norm.ptr, a.xn, ne, hc, nt, clear, c.eps, self.hc_cnt.as_ref().filter(|_| nt <= HC_CNT).map_or(0, |b| b.addr()), xq)?,
             None => self.gnorm(r, hr.norm.ptr, a.xn, nt)?,
         }
         let mut silu_done = false;
@@ -2888,8 +2911,8 @@ impl<'a> GpuModel<'a> {
                 g.gemm_dense(&hr.down, nt, a.xn, d, a.lo, c.hc_rank, 0)?;
                 g.gemm_dense(inj, nt, a.xn, d, a.inj, hc, 0)?;
             }
-            Some(inj) if nt == 1 && g.gemvq2_silu(&hr.down, inj, a.xn, a.lo, a.inj, 1.0 / hc as f32)? => silu_done = true,
-            Some(inj) => g.gemvq2(&hr.down, inj, a.xn, d, 0, a.lo, a.inj, nt)?,
+            Some(inj) if nt == 1 && g.gemvq2_silu(&hr.down, inj, a.xn, xq, a.lo, a.inj, 1.0 / hc as f32)? => silu_done = true,
+            Some(inj) => g.gemvq2(&hr.down, inj, a.xn, d, xq, a.lo, a.inj, nt)?,
             None => self.hmv(a, &hr.down, a.xn, d, a.lo, c.hc_rank, nt)?,
         }
         if !silu_done { g.hc_silu(a.lo, 1.0 / hc as f32, nt * c.hc_rank)?; }
@@ -4518,6 +4541,8 @@ impl<'a> GpuModel<'a> {
         self.tokens += nt;
         let fast = self.expert_fast_path();
         let k = self.m.cfg.n_expert_used;
+        // Fork F7: the swaps uploaded beside the forward that just finished go into the tables.
+        if let Some(c) = self.cache.as_mut() { c.commit_swaps(self.m, &*self.gpu)?; }
         if let (Some(cache), Some(w)) = (self.cache.as_mut(), self.worker.as_ref()) {
             for il in self.first..self.first + self.layers.len() {
                 if cache.layer(il).is_none() { continue; }

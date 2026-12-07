@@ -431,7 +431,7 @@ impl GpuModel<'_> {
                 // into them during decode) and right after they are uploaded again.
                 let check = std::env::var_os("STRATA_LEND_CHECK").is_some_and(|v| v != "0");
                 if out && check { let (n, bad) = cache.check_lent(q.m, &*q.gpu)?; crate::say!("lend check before prefill: {bad} of {n} lent experts differ from the file"); }
-                if out { cache.lend_out(&*q.gpu)?; } else { cache.take_back(q.m, &*q.gpu)?; }
+                if out { cache.lend_out(q.m, &*q.gpu)?; } else { cache.take_back(q.m, &*q.gpu)?; }
                 if !out && check { let (n, bad) = cache.check_lent(q.m, &*q.gpu)?; crate::say!("lend check after upload: {bad} of {n} lent experts differ from the file"); }
             }
             p = q.next.as_deref_mut();
@@ -691,7 +691,7 @@ impl GpuModel<'_> {
         let l = &pf.lay;
         let (x, h) = (at(0), at(l.h));
         let ha = HcAt { xn: at(l.xn), lo: at(l.lo), hg: at(l.hg), inj: at(l.inj), h, hq: 0, emb: at(l.emb), pk: at(l.pk), pq: at(l.pq), pg: at(l.pg),
-                        pn: at(l.pn), pv: at(l.pv), gemm: true };
+                        pn: at(l.pn), pv: at(l.pv), gemm: true, xnq: 0 };
         let (dk, nk, nv) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank);
         let (dv, channels) = (c.ssm_dv(), c.ssm_d_inner + 2 * nk * dk);
         let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);

@@ -95,6 +95,13 @@ pub struct ExpertCache {
     /// The experts are read in place from the mapped model file (`map_experts`): no pools, every expert resident.
     mapped: bool,
     lend: Option<Lend>,
+    /// Fork F7 (`STRATA_SWAP_DEFER`, on by default): `adapt`'s swaps as (layer, expert, slot). The evicted expert's
+    /// table entry is cleared at once; `pend` waits for `upload_swaps` (on the copy stream, after the next forward is
+    /// launched, so the DMA runs beside it instead of holding the main stream), `up` for `commit_swaps` to point the
+    /// table at the slot once that copy is done. No table entry names a slot while it is written.
+    defer: bool,
+    pend: Vec<(usize, usize, usize)>,
+    up: Vec<(usize, usize, usize)>,
 }
 
 /// Where routing profiles and calibration files live: `$XDG_CACHE_HOME`, `%LOCALAPPDATA%` on Windows, else
@@ -252,7 +259,8 @@ impl ExpertCache {
             });
         }
         let prompt = vec![0.0; counts.len()];
-        let mut cache = ExpertCache { pools, specs: pool_specs, full: (0, 0), layers: out, n_expert: n, counts, long, prompt, steady, profile, recorded: false, swaps: 0, mapped, lend: None };
+        let mut cache = ExpertCache { pools, specs: pool_specs, full: (0, 0), layers: out, n_expert: n, counts, long, prompt, steady, profile, recorded: false, swaps: 0, mapped, lend: None,
+            defer: std::env::var("STRATA_SWAP_DEFER").map_or(true, |v| v != "0"), pend: Vec::new(), up: Vec::new() };
         if mapped { return Ok(cache); }
         cache.fill(m, gpu)?;
         cache.full = (cache.slot_bytes_total(), cache.slots());
@@ -296,6 +304,7 @@ impl ExpertCache {
     /// caller clears them. Returns whether the slots changed.
     pub fn resize(&mut self, m: &Model, gpu: &dyn Backend, budget: usize) -> anyhow::Result<bool> {
         if self.mapped { return Ok(false); }
+        self.commit_swaps(m, gpu)?;
         let total: usize = self.specs.iter().map(|(b, k)| b * k).sum();
         let frac = (budget.min(self.full.0) as f64 / total.max(1) as f64).min(1.0);
         let want: Vec<usize> = self.specs.iter().map(|&(_, k)| pool_slots(frac, k, 1)).collect();
@@ -335,6 +344,49 @@ impl ExpertCache {
         Ok(())
     }
 
+    /// Fork F7: the copies of the deferred swaps, on the copy stream beside the forward just launched (the main
+    /// stream is not joined: the slots are in no table, and the last forward that read their old experts finished
+    /// before this one was launched). The table entries wait for `commit_swaps`.
+    pub fn upload_swaps(&mut self, m: &Model, gpu: &dyn Backend) -> anyhow::Result<()> {
+        if self.pend.is_empty() { return Ok(()); }
+        let pend = std::mem::take(&mut self.pend);
+        let mut r = Ok(());
+        gpu.copy_independent(&mut || {
+            for &(il, e, slot) in &pend {
+                // place() sets the host table entry; it is put back to -1 until the commit.
+                if let Err(x) = self.place(m, gpu, il, e, slot, false, false) { r = Err(x); break; }
+                self.layers[il].as_mut().unwrap().table[e] = -1;
+            }
+            Ok(())
+        })?;
+        r?;
+        self.up.extend(pend);
+        Ok(())
+    }
+
+    /// Fork F7: point the tables at the swapped-in experts whose copies were queued: the main stream waits for the
+    /// copy stream first. Swaps not yet uploaded (no forward ran since `adapt`) are copied here, on the main stream.
+    pub fn commit_swaps(&mut self, m: &Model, gpu: &dyn Backend) -> anyhow::Result<()> {
+        if self.pend.is_empty() && self.up.is_empty() { return Ok(()); }
+        let mut touched = Vec::new();
+        for (il, e, slot) in std::mem::take(&mut self.pend) {
+            self.place(m, gpu, il, e, slot, false, false)?;
+            touched.push(il);
+        }
+        if !self.up.is_empty() {
+            gpu.copy_join()?;
+            for (il, e, slot) in std::mem::take(&mut self.up) {
+                let idx = self.pools[self.layers[il].as_ref().unwrap().pool].idx(slot);
+                self.layers[il].as_mut().unwrap().table[e] = idx;
+                touched.push(il);
+            }
+        }
+        touched.sort();
+        touched.dedup();
+        for il in touched { self.sync_table(gpu, il)?; }
+        Ok(())
+    }
+
     fn sync_table(&mut self, gpu: &dyn Backend, il: usize) -> anyhow::Result<()> {
         if let Some(lx) = self.layers[il].as_ref() { gpu.put(&lx.table, &lx.table_dev, 0)?; }
         Ok(())
@@ -362,6 +414,7 @@ impl ExpertCache {
     /// stride still address every slot of a layer (decode graphs keep their addresses). The slots are filled here
     /// and by every `take_back`; `lend_out` empties them before a chunked prefill. Returns the extra slots.
     pub fn attach_lend(&mut self, m: &Model, gpu: &dyn Backend, slab: Buf) -> anyhow::Result<usize> {
+        self.commit_swaps(m, gpu)?;
         let sum: usize = self.pools.iter().map(|p| p.buf.len()).sum();
         if sum == 0 || slab.len() == 0 { return Ok(0); }
         let (mut at, end) = (slab.addr(), slab.addr() + slab.len() as u64);
@@ -395,7 +448,8 @@ impl ExpertCache {
 
     /// Before a chunked prefill: the experts in the lent slots go back to the CPU and the slab, zeroed as at its
     /// allocation, belongs to the prefill. No-op when nothing is lent or it is out already.
-    pub fn lend_out(&mut self, gpu: &dyn Backend) -> anyhow::Result<()> {
+    pub fn lend_out(&mut self, m: &Model, gpu: &dyn Backend) -> anyhow::Result<()> {
+        self.commit_swaps(m, gpu)?;
         let Some(l) = self.lend.as_mut().filter(|l| !l.out) else { return Ok(()) };
         l.out = true;
         let mut touched = Vec::new();
@@ -417,6 +471,7 @@ impl ExpertCache {
     /// After a prefill: fill the lent slots again with each pool's hottest experts on the CPU (by `counts`, then the
     /// long-term counts). No-op when nothing is lent out.
     pub fn take_back(&mut self, m: &Model, gpu: &dyn Backend) -> anyhow::Result<()> {
+        self.commit_swaps(m, gpu)?;
         let Some(l) = self.lend.as_mut().filter(|l| l.out) else { return Ok(()) };
         l.out = false;
         let n = self.n_expert;
@@ -590,6 +645,7 @@ impl ExpertCache {
     pub fn adapt(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<()> {
         if self.mapped { return Ok(()); }
         if self.profile.is_none() { return Ok(()); }
+        self.commit_swaps(m, gpu)?;
         for c in &mut self.counts { *c *= KEEP; }
         for c in &mut self.long { *c *= LONG_KEEP; }
         self.swap(m, gpu, max_swaps)
@@ -610,8 +666,13 @@ impl ExpertCache {
                 let (oil, oe) = self.pools[p].owner[slot];
                 self.layers[oil].as_mut().unwrap().table[oe] = -1;
                 self.pools[p].owner[slot] = (h / n, h % n);
-                self.place(m, gpu, h / n, h % n, slot, false, false)?;
-                touched.extend([oil, h / n]);
+                if self.defer {
+                    self.pend.push((h / n, h % n, slot));
+                    touched.push(oil);
+                } else {
+                    self.place(m, gpu, h / n, h % n, slot, false, false)?;
+                    touched.extend([oil, h / n]);
+                }
                 self.swaps += 1;
             }
             touched.sort();
@@ -849,7 +910,7 @@ mod tests {
             host: None,
         })).collect();
         let mut c = ExpertCache { pools: vec![pool], specs: vec![(128, layers * n)], full: (layers * n * 128, layers * n), layers: ls, n_expert: n, counts: vec![0.0; layers * n],
-            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, mapped: false };
+            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, mapped: false, lend: None, defer: false, pend: Vec::new(), up: Vec::new() };
         for il in 0..layers {
             for e in 0..resident {
                 c.pools[0].owner.push((il, e));

@@ -311,8 +311,14 @@ impl Sampler {
         // Tokens below e^-20 of the best one are dropped first so only a few are sorted, not the whole vocabulary.
         let mut c: Vec<(usize, f32)> = logits.iter().enumerate().filter(|x| *x.1 >= lo)
             .map(|(i, &l)| (i, (l - m) / self.temp)).filter(|x| x.1 > -20.0).map(|(i, x)| (i, x.exp())).collect();
-        c.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        if self.top_k > 0 { c.truncate(self.top_k); }
+        // Fork: with top_k, select the k best first (the same set, as the order is total) and sort only those: at
+        // temp 1 thousands of tokens pass the e^-20 cut, and sorting them all took most of the pick.
+        let ord = |a: &(usize, f32), b: &(usize, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+        if self.top_k > 0 && c.len() > self.top_k {
+            c.select_nth_unstable_by(self.top_k - 1, ord);
+            c.truncate(self.top_k);
+        }
+        c.sort_by(ord);
         let total: f32 = c.iter().map(|x| x.1).sum();
         let (mut acc, mut n) = (0.0, c.len());
         for (j, x) in c.iter().enumerate() {
