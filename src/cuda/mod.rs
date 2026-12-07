@@ -20,10 +20,10 @@ pub(crate) const QTYPES: [GgmlType; 30] = {
 /// Fork H1: GPU top-k (`topk_rows`): blocks per row, candidates per row.
 pub(crate) const TOPK_PARTS: usize = 64;
 pub(crate) const TOPK_K: usize = 64;
-pub(crate) const KERNELS: [&str; 91] = [
-    "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_merge", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
+pub(crate) const KERNELS: [&str; 94] = [
+    "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_t", "qsa_select", "qsa_select_g", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_merge", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
-    "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "quant_q8", "gemm_splitk_sum", "x_to_f16",
+    "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16",
     "hc_silu", "hc_mix", "hc_write", "ple_gate", "ple_conv", "dflash2_conv", "hadamard",
     "ink_mix", "ink_ctrl_gate", "ink_ctrl_out", "ink_ctrl_gate_b", "ink_ctrl_out_b", "ink_conv", "ink_conv_batch", "ink_clip", "ink_attn", "ink_attn_128", "ink_attn_128_q4", "ink_attn_merge",
     "ink_attn_prefill_32", "ink_attn_prefill_64", "ink_attn_prefill_128", "ink_attn_prefill_128_old", "ink_attn_prefill_128_kp", "ink_attn_prefill_128_kp16", "ink_attn_prefill_128_tc", "ink_attn_prefill_sh_32", "ink_attn_prefill_sh_64", "ink_attn_prefill_sh_128", "ink_ffn_sum", "ink_ffn_sum_mb", "ink_slots", "ink_route", "attn_sel", "mla_attn", "mla_attn_tc", "mla_combine", "idx_score", "idx_score_dec", "vit_attn", "vit_norm", "vit_bias", "vit_rope", "vit_attn_tc_80", "vit_attn_tc_128",
@@ -408,6 +408,24 @@ pub(crate) fn attn_prefill_smem_bk(hd: usize, bk: usize) -> usize {
     2 * (FA_BQ + 2 * bk) * pq + 2 * FA_BQ * (bk + ATTN_SMEM_PAD)
 }
 
+/// Whether `attn_prefill_gather` has a variant for these heads: head_dim 256 and a query group (nh / nkv) the
+/// kernel's switch names. Prefill keeps the tile sweep for any other layer rather than reach the kernel's trap.
+pub(crate) fn attn_prefill_gather_fits(nh: usize, nkv: usize, hd: usize) -> bool {
+    hd == 256 && nkv > 0 && nh % nkv == 0 && matches!(nh / nkv, 1 | 2 | 4 | 8 | 12 | 16)
+}
+
+/// Whether `attn_prefill_gather` reads a cache of these K/V modes: f16, q8, q4 and q2 (0 to 3) as stored. The turbo
+/// modes (4 to 6) hold rotated rows that attention meets with a rotated Q, which the gather does not do.
+pub(crate) fn attn_prefill_gather_reads_kv(k_mode: u32, v_mode: u32) -> bool { k_mode < 4 && v_mode < 4 }
+
+/// Shared memory one `attn_prefill_gather` launch requests: `G * hd` query values, four warp partials of `hd`, the
+/// chunk's `G * C` scores (overwritten by their weights), and the `G` rescale / max / sum words. The single place that knows the layout;
+/// the kernel's `ga_sm` carves the same buffer in the same order.
+pub(crate) fn attn_prefill_gather_smem(g: usize, hd: usize) -> usize {
+    const C: usize = 32;
+    (g * hd + 4 * hd + g * C + 3 * g) * 4
+}
+
 /// The user-facing error for a device `cc` with an NVRTC that cannot target it, `None` when the pair is fine.
 /// CUDA 13 dropped Volta (and older), not Turing, so an sm_70 device must be compiled by NVRTC 12.x; saying it here keeps NVRTC's own
 /// `invalid value for --gpu-architecture` from being the first thing the user sees.
@@ -476,12 +494,15 @@ fn int8_gemm_arch(cc: (i32, i32)) -> bool { cc.0 >= 8 }
 /// `usize::MAX` for `gemvn_*` whose request depends on the tensor shape (`xq_smem * nt`, `gemv_cfg`), and `None`
 /// for every kernel that never asks for more than the 48 KiB default (`attn_decode_*`, `attn_merge`, the rest).
 pub(crate) fn dyn_shmem_need(name: &str) -> Option<(&'static str, usize)> {
-    let family = if name.starts_with("attn_prefill") { "attn_prefill_*" }
+    let family = if name.starts_with("attn_prefill_gather") { "attn_prefill_gather" }
+        else if name.starts_with("attn_prefill") { "attn_prefill_*" }
         else if name.starts_with("attn_decode_gqa") { "attn_decode_gqa*" }
         else if name.starts_with("gemvn") { "gemvn_*" }
         else if name.starts_with("mla_attn") { "mla_attn*" }
         else { return None };
     let need = match family {
+        // One entry point, hd 256, G up to 16 (32 KiB at 16).
+        "attn_prefill_gather" => attn_prefill_gather_smem(16, 256),
         "attn_prefill_*" => attn_prefill_smem(name["attn_prefill_".len()..].parse::<usize>().ok()?),
         "attn_decode_gqa*" => {
             let hd = name["attn_decode_gqa".len()..].trim_start_matches('4');
@@ -654,6 +675,18 @@ pub fn cfg(grid: (u32, u32), block: u32, smem: u32) -> LaunchConfig {
 /// Launch kernel `$name` with `cfg`; every argument is evaluated into a local so the builder can borrow it.
 /// `STRATA_CUDA_SYNC`: wait for every kernel right after its launch, so a device error (reported at the next sync
 /// otherwise) names the kernel that raised it. Debugging only: no graphs, and every launch pays a stream sync.
+/// `STRATA_QSA_SCORE=old`: the per-8-rows `qsa_score` instead of the tiled `qsa_score_t` (A/B).
+static QSA_SCORE_OLD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("STRATA_QSA_SCORE").is_ok_and(|v| v == "old"));
+/// `STRATA_QSA_SCORE_CHECK=1` (prefill chunks only): on the first 64 rows of each chunk, run both score
+/// kernels and print the largest abs / rel score difference and how many rows pick a different top-k block set.
+static QSA_SCORE_CHECK: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("STRATA_QSA_SCORE_CHECK").is_ok_and(|v| v == "1"));
+/// Fork L1: `STRATA_QSA_DEC_GRID` = CTAs of a decode/verify step's `qsa_score` (default 4 an SM).
+static QSA_DEC_GRID: std::sync::LazyLock<Option<usize>> = std::sync::LazyLock::new(|| std::env::var("STRATA_QSA_DEC_GRID").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0 && n <= 4096));
+/// `STRATA_QSA_SELECT=old`: `qsa_select` on the gather path too, instead of `qsa_select_g` (A/B).
+static QSA_SELECT_OLD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("STRATA_QSA_SELECT").is_ok_and(|v| v == "old"));
+/// `STRATA_QSA_SELECT_CHECK=1` (prefill chunks only): on the first 64 rows of each chunk, run both
+/// selects on the same scores and print how many rows' cell lists differ.
+static QSA_SELECT_CHECK: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("STRATA_QSA_SELECT_CHECK").is_ok_and(|v| v == "1"));
 static SYNC_EACH: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_CUDA_SYNC").is_some());
 
 /// `attn_host`: tokens and floats a token (nh * (hd + 2)) its mapped staging holds; queries, partials and positions,
@@ -1269,6 +1302,80 @@ impl DeviceTimer for CudaTimer {
 
     fn elapsed(&self) -> anyhow::Result<std::time::Duration> {
         Ok(std::time::Duration::from_secs_f64(f64::from(self.start.elapsed_ms(&self.end)?).max(0.0) / 1000.0))
+    }
+}
+
+impl Gpu {
+    fn raw_get<T: Copy + Default>(&self, addr: u64, n: usize) -> anyhow::Result<Vec<T>> {
+        let mut v = vec![T::default(); n];
+        self.wait()?;
+        let bytes = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, n * std::mem::size_of::<T>()) };
+        unsafe { result::memcpy_dtoh_async(bytes, addr, self.stream.cu_stream()) }?;
+        self.stream.synchronize()?;
+        Ok(v)
+    }
+
+    /// See `QSA_SELECT_CHECK`: both selects on the scores already in `score` (rows r0 = 0 ..), compared row by row.
+    fn qsa_select_check(&self, score: u64, sel: u64, step: u64, rows: usize, nbs: usize, top: usize, sst: usize) -> anyhow::Result<()> {
+        let p0 = self.raw_get::<i32>(step, 1)?[0] as usize;
+        if (p0 + rows) / 4 <= top { return Ok(()); }
+        launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, 0u64, step, 0i32, nbs as i32, top as i32, sst as i32, 0i32);
+        let a = self.raw_get::<i32>(sel, rows * sst)?;
+        launch!(self, "qsa_select_g", cfg((rows as u32, 1), 512, 0), score, sel, step, 0i32, nbs as i32, top as i32, sst as i32);
+        let b = self.raw_get::<i32>(sel, rows * sst)?;
+        let (mut diff_rows, mut diff_cells, mut checked) = (0usize, 0usize, 0usize);
+        for r in 0..rows {
+            let (x, y) = (&a[r * sst..(r + 1) * sst], &b[r * sst..(r + 1) * sst]);
+            if x[0] < 0 && y[0] < 0 { continue; }
+            checked += 1;
+            let (nx, ny) = (x[0].max(0) as usize, y[0].max(0) as usize);
+            if x[0] != y[0] || x[1..=nx] != y[1..=ny] {
+                diff_rows += 1;
+                let sy: std::collections::HashSet<i32> = y[1..=ny.min(sst - 1)].iter().copied().collect();
+                diff_cells += x[1..=nx.min(sst - 1)].iter().filter(|c| !sy.contains(c)).count();
+            }
+        }
+        crate::say!("qsa_select_check pos {p0} rows {checked} top {top}: rows with a different cell list {diff_rows}, cells missing {diff_cells}");
+        Ok(())
+    }
+
+    /// See `QSA_SCORE_CHECK`. Leaves `score` as the old kernel wrote it (the caller then writes the chosen kernel's).
+    fn qsa_score_check(&self, q: u64, pool: u64, score: u64, step: u64, rows: usize, nbs: usize, top: usize) -> anyhow::Result<()> {
+        let p0 = self.raw_get::<i32>(step, 1)?[0] as usize;
+        let nbm = (p0 + rows) / 4;
+        if nbm <= top { return Ok(()); }
+        let read = |this: &Self| -> anyhow::Result<Vec<f32>> { this.raw_get::<f32>(score, rows * nbs) };
+        launch!(self, "qsa_score_t", cfg((4 * self.sms as u32, 1), 256, 0), q, pool, score, step, 0i32, rows as i32, nbs as i32, top as i32);
+        let new = read(self)?;
+        launch!(self, "qsa_score", cfg((64, rows.div_ceil(8) as u32), 256, 0), q, pool, score, step, 0i32, rows as i32, nbs as i32, top as i32);
+        let old = read(self)?;
+        let (mut mabs, mut mrel, mut diff_rows, mut diff_cells, mut checked) = (0f32, 0f32, 0usize, 0usize, 0usize);
+        let topk = |v: &[f32]| -> Vec<usize> {
+            let mut idx: Vec<usize> = (0..v.len()).collect();
+            // larger score first, ties to the lower block (as qsa_select)
+            idx.sort_unstable_by(|&a, &b| v[b].partial_cmp(&v[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
+            idx.truncate(top);
+            idx.sort_unstable();
+            idx
+        };
+        for r in 0..rows {
+            let nb = (p0 + r + 1) / 4;
+            if nb <= top { continue; }
+            checked += 1;
+            let (a, b) = (&new[r * nbs..r * nbs + nb], &old[r * nbs..r * nbs + nb]);
+            for (x, y) in a.iter().zip(b) {
+                let d = (x - y).abs();
+                mabs = mabs.max(d);
+                if y.abs() > 1e-3 { mrel = mrel.max(d / y.abs()); }
+            }
+            let (sa, sb) = (topk(a), topk(b));
+            if sa != sb {
+                diff_rows += 1;
+                diff_cells += sa.iter().filter(|x| sb.binary_search(x).is_err()).count();
+            }
+        }
+        crate::say!("qsa_score_check pos {p0} rows {checked} blocks {nbm} top {top}: max abs {mabs:.3e} max rel {mrel:.3e}, rows with a different top-k set {diff_rows}, differing blocks {diff_cells} of {}", checked * top);
+        Ok(())
     }
 }
 
@@ -2023,6 +2130,26 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    /// QSA gather prefill: the CUDA launch of the `attn_prefill_gather` kernel (the HIP launch's twin). grid = (T, nkv),
+    /// 128 threads, dynamic shared memory per `attn_prefill_gather_smem`.
+    fn attn_prefill_gather(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize,
+                           hd: usize, scale: f32, sel: u64, sst: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(attn_prefill_gather_reads_kv(self.kv_k_mode, self.kv_v_mode), "attn_prefill_gather: a turbo K/V cache needs the rotated Q");
+        anyhow::ensure!(attn_prefill_gather_fits(nh, nkv, hd),
+                        "attn_prefill_gather: head_dim {hd} with {nh} heads on {nkv} KV heads unsupported (256, group 1/2/4/8/12/16)");
+        let smem = attn_prefill_gather_smem(nh / nkv, hd) as u32;
+        anyhow::ensure!(smem <= self.max_smem, "attn_prefill_gather: {smem} B of shared memory, {} allowed", self.max_smem);
+        launch!(self, "attn_prefill_gather", cfg((t as u32, nkv as u32), 128, smem),
+            q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, sel, sst as i32);
+        Ok(())
+    }
+    /// Not on a turbo K/V cache: the gather does not rotate Q (`attn_prefill_gather_reads_kv`).
+    /// `STRATA_QSA_GATHER_CUDA=0` keeps the tile sweep on CUDA (the kernel is new on NVIDIA cards).
+    fn has_qsa_gather(&self) -> bool {
+        attn_prefill_gather_reads_kv(self.kv_k_mode, self.kv_v_mode)
+            && std::env::var("STRATA_QSA_GATHER_CUDA").map_or(true, |v| v != "0")
+    }
+
     fn attn_sel(&self, q: u64, kc: u64, vc: u64, idx: u64, cnt: u64, out: u64, nt: usize, nh: usize, nkv: usize, hd: usize, ns: usize, scale: f32) -> anyhow::Result<()> {
         let per = nh / nkv.max(1);
         anyhow::ensure!(hd % 32 == 0 && hd <= 256 && nkv > 0 && nh % nkv == 0 && per <= 32, "attn_sel: unsupported shape nh={nh} nkv={nkv} hd={hd}");
@@ -2104,8 +2231,25 @@ impl Backend for Gpu {
     }
 
     fn qsa_select(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize) -> anyhow::Result<()> {
-        launch!(self, "qsa_score", cfg((64, rows.div_ceil(8) as u32), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
-        launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32);
+        if *QSA_SCORE_CHECK && r0 == 0 && rows >= 64 { self.wait()?; self.qsa_score_check(q, pool, score, step, rows, nbs, top)?; }
+        // Decode and verify steps (a few rows) keep the per-8-rows kernel: the tiled one computes all 64 rows of its tile.
+        if *QSA_SCORE_OLD || rows < 16 {
+            // Fork L1: a decode/verify step's score is a memory-bound read of the whole pool (8 MB at 64K): 64 CTAs
+            // (~1.4 an SM) left bandwidth unused. The kernel strides blocks by gridDim.x, so any width is exact.
+            // 4 CTAs an SM: 59.7 -> 42.3 us a call at 120K on an RTX 3070 (64 before; 8 an SM 46.0).
+            let gx = if rows < 16 { QSA_DEC_GRID.unwrap_or(4 * self.sms) as u32 } else { 64 };
+            launch!(self, "qsa_score", cfg((gx, rows.div_ceil(8) as u32), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
+        } else {
+            launch!(self, "qsa_score_t", cfg((4 * self.sms as u32, 1), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
+        }
+        if mw == 0 && *QSA_SELECT_CHECK && r0 == 0 && rows >= 64 { self.wait()?; self.qsa_select_check(score, sel, step, rows, nbs, top, sst)?; }
+        // Decode and verify steps (a few rows) keep the 1024-thread select: one row a step is latency, not throughput.
+        // (qsa_select_g for decode measured 2.5x slower at 120K on an RTX 3070: kept off.)
+        if mw == 0 && !*QSA_SELECT_OLD && rows >= 16 {
+            launch!(self, "qsa_select_g", cfg((rows as u32, 1), 512, 0), score, sel, step, r0 as i32, nbs as i32, top as i32, sst as i32);
+        } else {
+            launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32);
+        }
         Ok(())
     }
 
@@ -2263,6 +2407,24 @@ impl Backend for Gpu {
 
 #[cfg(test)]
 mod tests {
+    /// The gather gate names exactly the kernel's query groups at head_dim 256; anything else keeps the tile sweep.
+    #[test]
+    fn gather_gate_follows_the_kernel_switch() {
+        for g in [1, 2, 4, 8, 12, 16] { assert!(super::attn_prefill_gather_fits(4 * g, 4, 256), "G {g}"); }
+        for g in [3, 6, 32] { assert!(!super::attn_prefill_gather_fits(4 * g, 4, 256), "G {g}"); }
+        assert!(!super::attn_prefill_gather_fits(16, 2, 128));
+        assert!(!super::attn_prefill_gather_fits(10, 4, 256));
+        assert!(!super::attn_prefill_gather_fits(16, 0, 256));
+    }
+
+    /// The gather takes the caches it reads as stored and leaves every turbo mode (rotated rows) to the tile sweep.
+    #[test]
+    fn gather_gate_leaves_turbo_kv_to_the_sweep() {
+        for (k, v) in [(0, 0), (1, 1), (2, 2), (3, 3), (1, 0)] { assert!(super::attn_prefill_gather_reads_kv(k, v), "{k}/{v}"); }
+        for (k, v) in [(4, 4), (5, 5), (6, 6), (4, 5), (4, 6), (0, 4), (4, 0)] { assert!(!super::attn_prefill_gather_reads_kv(k, v), "{k}/{v}"); }
+        for name in ["turbo4", "turbo3", "turbo2"] { assert!(!super::attn_prefill_gather_reads_kv(super::parse_kv_mode(name), super::parse_kv_mode(name)), "{name}"); }
+    }
+
     #[test]
     fn prune_ptx_drops_only_stale_ptx() {
         let d = std::env::temp_dir().join(format!("strata_prune_{}", std::process::id()));
@@ -2484,8 +2646,8 @@ mod tests {
     #[test]
     fn kernel_names() {
         let (sm70, sm80) = (super::kernel_names(false), super::kernel_names(true));
-        assert_eq!(sm80.len(), 470);
-        assert_eq!(sm70.len(), 398);
+        assert_eq!(sm80.len(), 471);
+        assert_eq!(sm70.len(), 399);
         assert!(sm70.iter().all(|n| !n.starts_with("gemmi") && !n.starts_with("gemmd")),
             "sm_70 must not load the int8 prefill GEMM: {:?}",
             sm70.iter().filter(|n| n.starts_with("gemmi")).collect::<Vec<_>>());
@@ -2496,7 +2658,7 @@ mod tests {
     #[test]
     fn kernel_names_tu11x_dp4a() {
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 446);
+        assert_eq!(tu11x.len(), 447);
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),
@@ -2511,6 +2673,8 @@ mod tests {
         assert_eq!(super::dyn_shmem_need("attn_prefill_64"), Some(("attn_prefill_*", super::attn_prefill_smem(64))));
         assert_eq!(super::dyn_shmem_need("attn_prefill_128"), Some(("attn_prefill_*", super::attn_prefill_smem(128))));
         assert_eq!(super::dyn_shmem_need("attn_prefill_256"), Some(("attn_prefill_*", super::attn_prefill_smem(256))));
+        // attn_prefill_gather: G * hd queries, four warp partials, G * 32 scores and weights, three G words.
+        assert_eq!(super::dyn_shmem_need("attn_prefill_gather"), Some(("attn_prefill_gather", super::attn_prefill_gather_smem(16, 256))));
         // attn_decode_gqa: 8 query slices per head group, plus 2 chunks of 32 K and V positions at head_dim 128/256.
         assert_eq!(super::dyn_shmem_need("attn_decode_gqa_64"), Some(("attn_decode_gqa*", 2048)));
         assert_eq!(super::dyn_shmem_need("attn_decode_gqa_128"), Some(("attn_decode_gqa*", 36864)));

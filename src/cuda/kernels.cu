@@ -6780,6 +6780,121 @@ __device__ void attn_prefill_llama(const float* q, const u16* kc, const u16* vc,
     }
 DEF_FA(64) DEF_FA(128) DEF_FA(256)
 
+// ---- QSA gather prefill (head_dim 256) ----
+// grid = (T, nkv), block = 128 (4 warps): token qi = blockIdx.x (position step[0] + qi) attends only its `sel` row of
+// cells (qsa_select's cell-list mode: [count, cells...], count -1 = dense row 0 ..= pos), so the block's cost is flat
+// in depth instead of sweeping the tile range. The structure is attn_decode_t's sel consumption (cell-list loads
+// through ldkv, per-lane slices, warp-summed scores, online softmax in chunks of C cells) with attn_prefill_t's
+// geometry: each block is one KV head, all G = nh / nkv query heads of it. hd = 256 (PER = 8: 32 lanes x 8 dims).
+// K/V are dequantized by ldkv exactly as attn_decode_t does (q8 or f16; the rotated turbo layouts would need Q and
+// the output rotated, and the HIP backend does not offer them).
+template <int G>
+__device__ __forceinline__ void attn_prefill_gather_t(const float* q, const u16* kc, const u16* vc, const float* qg,
+                                                      float* out, const int* step, int nh, int nkv, float scale,
+                                                      const int* sel, int sst) {
+    constexpr int hd = 256, PER = 8, C = 32, W = 4, J = C / W;  // cells per chunk, per warp
+    extern __shared__ float ga_sm[];
+    float* sq = ga_sm;                  // G * hd query values
+    float* sacc = sq + G * hd;          // W * hd block partials of the epilogue
+    float* ss = sacc + W * hd;          // G * C scores of the chunk, then their weights
+    float* sc = ss + G * C;             // G rescale factors
+    float* sm = sc + G;                 // G running maxima
+    float* sl = sm + G;                 // G running sums
+    const int qi = blockIdx.x, kvh = blockIdx.y, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    const int* s = sel + (size_t)qi * sst;
+    int n = s[0], dense = n < 0;
+    if (dense) n = step[0] + qi + 1;
+    auto cell = [&](int i) { return dense ? i : s[1 + i]; };
+    for (int i = tid; i < G * hd; i += 128) sq[i] = q[(size_t)qi * nh * hd + kvh * G * hd + i];
+    if (tid < G) { sm[tid] = -INFINITY; sl[tid] = 0.0f; }
+    __syncthreads();
+    float acc[G][PER];
+    for (int i = 0; i < G; i++)
+        for (int d = 0; d < PER; d++) acc[i][d] = 0.0f;
+    for (int c0 = 0; c0 < n; c0 += C) {
+        // This warp's J cells of the chunk: each lane the 8 dims at lane * 8 (ascending dims, as attn_decode_t).
+        unsigned kr[J][PER / 2];
+        float kf[J][PER];
+#pragma unroll
+        for (int j = 0; j < J; j++) {
+            int t = c0 + w * J + j;
+            for (int d = 0; d < PER / 2; d++) kr[j][d] = 0;
+            if (t < n) {
+                size_t r = ((size_t)cell(t) * nkv + kvh) * hd + lane * PER;
+                ldkv<K_MODE, PER, TQ_KBITS>(kc, r, hd, kr[j]);
+            }
+            for (int d = 0; d < PER; d++) kf[j][d] = hraw(kr[j], d);
+        }
+#pragma unroll
+        for (int j = 0; j < J; j++)
+#pragma unroll
+            for (int i = 0; i < G; i++) {
+                float s = 0.0f;
+                for (int d = 0; d < PER; d++) s += sq[i * hd + lane * PER + d] * kf[j][d];
+                s = warp_sum(s);
+                int t = c0 + w * J + j;
+                if (lane == 0) ss[i * C + w * J + j] = t < n ? s * scale : -INFINITY;
+            }
+        __syncthreads();
+        // Online softmax: warp w owns heads w, w + W, ...; it reads all C cells the four warps wrote.
+        for (int i = w; i < G; i += W) {
+            float mn = fmaxf(sm[i], warp_max(ss[i * C + lane]));
+            float cs = sm[i] == -INFINITY ? 0.0f : expf(sm[i] - mn);
+            float e = expf(ss[i * C + lane] - mn);
+            ss[i * C + lane] = e;
+            float l = sl[i] * cs + warp_sum(e);
+            if (lane == 0) { sm[i] = mn; sl[i] = l; sc[i] = cs; }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < G; i++)
+            for (int d = 0; d < PER; d++) acc[i][d] *= sc[i];
+#pragma unroll
+        for (int j = 0; j < J; j++) {
+            int t = c0 + w * J + j;
+            if (t >= n) continue;
+            unsigned vr[PER / 2];
+            size_t r = ((size_t)cell(t) * nkv + kvh) * hd + lane * PER;
+            ldkv<V_MODE, PER, TQ_VBITS>(vc, r, hd, vr);
+            float e[G];
+            for (int i = 0; i < G; i++) e[i] = ss[i * C + w * J + j];
+#pragma unroll
+            for (int i = 0; i < G; i++)
+                for (int d = 0; d < PER; d++) acc[i][d] += e[i] * hraw(vr, d);
+        }
+        __syncthreads();
+    }
+    // Epilogue: sum the four warps' cell partials, normalize as attn_prefill_t does (inv = sc / den, no sink here).
+#pragma unroll
+    for (int i = 0; i < G; i++) {
+        for (int d = 0; d < PER; d++) sacc[w * hd + lane * PER + d] = acc[i][d];
+        __syncthreads();
+        float inv = sl[i] > 0.0f ? 1.0f / sl[i] : 0.0f;
+        for (int x = tid; x < hd; x += 128) {
+            float o = sacc[x] + sacc[hd + x] + sacc[2 * hd + x] + sacc[3 * hd + x];
+            float gate = qg ? sigmoid(qg[(size_t)qi * nh * 2 * hd + (kvh * G + i) * 2 * hd + hd + x]) : 1.0f;
+            out[(size_t)qi * nh * hd + (kvh * G + i) * hd + x] = o * inv * gate;
+        }
+        __syncthreads();
+    }
+}
+// QSA cell lists only exist for hd = 256; the launcher bails on anything else. G is the query group of a KV head
+// (nh / nkv): a switch rather than a runtime loop, so the per-thread accumulator stays in registers.
+extern "C" __global__ void __launch_bounds__(128) attn_prefill_gather(const float* q, const u16* kc, const u16* vc,
+                                                                     const float* qg, float* out, const int* step, int T,
+                                                                     int nh, int nkv, float scale, const int* sel, int sst) {
+    switch (nh / nkv) {
+        case 1: attn_prefill_gather_t<1>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
+        case 2: attn_prefill_gather_t<2>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
+        case 4: attn_prefill_gather_t<4>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
+        case 8: attn_prefill_gather_t<8>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
+        case 12: attn_prefill_gather_t<12>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
+        case 16: attn_prefill_gather_t<16>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
+        default: __trap();
+    }
+}
+
+
 // ---- QSA sparse attention indexer (qwen4exp, see Model::qsa) ----
 // Raw indexer keys (128 dims) are pooled per block of 4 positions: mean, rms norm, NEOX rope at the block's first
 // position. A query row scores each complete block by sum over its 4 heads of relu(q . k) / sqrt(128) and attends to
@@ -6839,6 +6954,80 @@ extern "C" __global__ void qsa_score(const float* q, const float* pool, float* s
                 s += fmaxf(warp_sum(qv.x * k.x + qv.y * k.y + qv.z * k.z + qv.w * k.w), 0.0f);
             }
             if (lane == 0) score[(size_t)(r1 + j) * nbs + b] = s / sqrtf((float)QSA_D);
+        }
+    }
+}
+
+// Tiled qsa_score (same inputs and output as qsa_score; STRATA_QSA_SCORE=old keeps that one). grid = (G, 1), block = 256:
+// a CTA scores tiles of 64 pooled blocks (b0 = 64 * blockIdx.x, + 64 * G, ...) against all `rows` (<= 64) query rows, the
+// 4 * rows query vectors and the 64 keys staged through shared memory 16 dimensions at a time, so each key is read once a
+// tile for every row instead of once per 8 rows. Thread (rg, bg) = (tid / 16, tid % 16) holds rows 4rg .. 4rg + 3 (all
+// QSA_H heads) against blocks b0 + 4bg .. + 3: 64 fp32 accumulators. Head sums, relu and the causal / dense skips as qsa_score.
+#define QST_B 64
+#define QST_K 16
+extern "C" __global__ void __launch_bounds__(256) qsa_score_t(const float* q, const float* pool, float* score, const int* step,
+                                                              int r0, int rows, int nbs, int top) {
+    __shared__ __align__(16) float qs[QST_K][64 * QSA_H];
+    __shared__ __align__(16) float ks[QST_K][QST_B];
+    int tid = threadIdx.x, rg = tid >> 4, bg = tid & 15, p0 = step[0] + r0;
+    int nbm = (p0 + rows) / 4;
+    if (nbm <= top) return;
+    const float sc = 1.0f / sqrtf((float)QSA_D);
+    for (int b0 = blockIdx.x * QST_B; b0 < nbm; b0 += gridDim.x * QST_B) {
+        float acc[4][QSA_H][4];
+#pragma unroll
+        for (int i = 0; i < 4; i++)
+#pragma unroll
+            for (int h = 0; h < QSA_H; h++)
+#pragma unroll
+                for (int j = 0; j < 4; j++) acc[i][h][j] = 0.0f;
+        for (int d0 = 0; d0 < QSA_D; d0 += QST_K) {
+            // Q: 64 rows * QSA_H vectors of QST_K floats = 1024 float4 slots... 256 vectors * 4 float4: 4 per thread.
+#pragma unroll
+            for (int u = 0; u < 4; u++) {
+                int idx = u * 256 + tid, v = idx >> 2, c4 = idx & 3;  // vector v = row * QSA_H + head
+                float4 x = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (v / QSA_H < rows) x = *(const float4*)(q + (size_t)v * QSA_D + d0 + 4 * c4);
+                qs[4 * c4 + 0][v] = x.x; qs[4 * c4 + 1][v] = x.y; qs[4 * c4 + 2][v] = x.z; qs[4 * c4 + 3][v] = x.w;
+            }
+            {
+                int b = tid >> 2, c4 = tid & 3;
+                float4 x = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (b0 + b < nbm) x = *(const float4*)(pool + (size_t)(b0 + b) * QSA_D + d0 + 4 * c4);
+                ks[4 * c4 + 0][b] = x.x; ks[4 * c4 + 1][b] = x.y; ks[4 * c4 + 2][b] = x.z; ks[4 * c4 + 3][b] = x.w;
+            }
+            __syncthreads();
+#pragma unroll
+            for (int kk = 0; kk < QST_K; kk++) {
+                float4 kv = *(const float4*)&ks[kk][4 * bg];
+                float kr[4] = {kv.x, kv.y, kv.z, kv.w};
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    float4 qv = *(const float4*)&qs[kk][(4 * rg + i) * QSA_H];
+                    float qr[4] = {qv.x, qv.y, qv.z, qv.w};
+#pragma unroll
+                    for (int h = 0; h < QSA_H; h++)
+#pragma unroll
+                        for (int j = 0; j < 4; j++) acc[i][h][j] = fmaf(qr[h], kr[j], acc[i][h][j]);
+                }
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            int r = 4 * rg + i;
+            if (r >= rows) continue;
+            int nb = (p0 + r + 1) / 4;
+            if (nb <= top) continue;
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                int b = b0 + 4 * bg + j;
+                if (b >= nb) continue;
+                float s = 0.0f;
+#pragma unroll
+                for (int h = 0; h < QSA_H; h++) s += fmaxf(acc[i][h][j], 0.0f);
+                score[(size_t)r * nbs + b] = s * sc;
+            }
         }
     }
 }
@@ -6918,6 +7107,83 @@ extern "C" __global__ void __launch_bounds__(1024) qsa_select(const float* score
         for (int p = 4 * nb + tid; p <= pos; p += blockDim.x) sel[1 + 4 * top + p - 4 * nb] = p;
         if (tid == 0) sel[0] = 4 * top + pos + 1 - 4 * nb;
     }
+}
+
+// Exclusive prefix sum over a block of any whole number of warps (<= 1024 threads); `tot` gets the total.
+__device__ int block_scan_n(int v, int* tot) {
+    __shared__ int ws2[32];
+    int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5, x = v;
+    for (int o = 1; o < 32; o <<= 1) { int y = __shfl_up_sync(0xffffffff, x, o); if (lane >= o) x += y; }
+    __syncthreads();
+    if (lane == 31) ws2[w] = x;
+    __syncthreads();
+    if (w == 0) {
+        int s = lane < nw ? ws2[lane] : 0;
+        for (int o = 1; o < 32; o <<= 1) { int y = __shfl_up_sync(0xffffffff, s, o); if (lane >= o) s += y; }
+        if (lane < nw) ws2[lane] = s;
+    }
+    __syncthreads();
+    *tot = ws2[nw - 1];
+    return x - v + (w ? ws2[w - 1] : 0);
+}
+
+// qsa_select for the gather path only (mw = 0: cell lists), same output as qsa_select (STRATA_QSA_SELECT=old keeps
+// that one). grid = rows, block = 512 (two or three rows an SM at once instead of one). The radix passes read the row
+// coalesced (element it * 512 + tid) and add to the histogram once per distinct bin of a warp (__match_any_sync)
+// instead of once per element: most scores share their top byte. The ordered compaction walks the row in coalesced
+// tiles with a block scan per tile instead of one strided chunk per thread.
+extern "C" __global__ void __launch_bounds__(512) qsa_select_g(const float* score, int* sel, const int* step, int r0, int nbs,
+                                                               int top, int sst) {
+    int r = blockIdx.x, pos = step[0] + r0 + r, nb = (pos + 1) / 4, tid = threadIdx.x, lane = tid & 31;
+    const unsigned* u = (const unsigned*)score + (size_t)r * nbs;  // scores are >= +0: their bits order as the values
+    sel += (size_t)r * sst;
+    if (nb <= top) {
+        if (tid == 0) sel[0] = -1;
+        return;
+    }
+    __shared__ int hist[256];
+    __shared__ unsigned sthr;
+    __shared__ int skk;
+    unsigned thr = 0, hi = 0;
+    int kk = top;
+    int nloop = (nb + blockDim.x - 1) / blockDim.x;
+    for (int sh = 24; sh >= 0; sh -= 8) {
+        for (int i = tid; i < 256; i += blockDim.x) hist[i] = 0;
+        __syncthreads();
+        for (int it = 0; it < nloop; it++) {
+            int i = it * blockDim.x + tid;
+            unsigned v = i < nb ? u[i] : 0u;
+            bool in = i < nb && (v & hi) == thr;
+            int bin = in ? (int)((v >> sh) & 255u) : -1;
+            unsigned m = __match_any_sync(0xffffffffu, bin);
+            if (in && lane == __ffs(m) - 1) atomicAdd(&hist[bin], __popc(m));
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int bin = 255;
+            for (; bin > 0 && kk > hist[bin]; bin--) kk -= hist[bin];
+            sthr = thr | (unsigned)bin << sh; skk = kk;
+        }
+        __syncthreads();
+        thr = sthr; kk = skk; hi |= 255u << sh;
+        __syncthreads();
+    }
+    int base = 0, eqbase = 0;
+    for (int it = 0; it < nloop; it++) {
+        int i = it * blockDim.x + tid;
+        unsigned v = i < nb ? u[i] : 0u;
+        int g = i < nb && v > thr, e = i < nb && v == thr, tg, te;
+        int pg = block_scan_n(g, &tg);
+        int pe = block_scan_n(e, &te);
+        int eqr = eqbase + pe;
+        if (g || (e && eqr < kk)) {
+            int o = base + pg + min(eqr, kk);
+            for (int m = 0; m < 4; m++) sel[1 + 4 * o + m] = 4 * i + m;
+        }
+        base += tg; eqbase += te;
+    }
+    for (int p = 4 * nb + tid; p <= pos; p += blockDim.x) sel[1 + 4 * top + p - 4 * nb] = p;
+    if (tid == 0) sel[0] = 4 * top + pos + 1 - 4 * nb;
 }
 
 // ---- CPU decode attention over a host-RAM KV cache (src/host_attn.rs), through a mapped mailbox ----
