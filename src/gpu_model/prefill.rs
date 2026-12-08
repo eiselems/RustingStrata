@@ -50,7 +50,7 @@ impl PfTimer {
     }
 }
 
-static PF_CPU_MAX: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| std::env::var("STRATA_PF_CPU_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(1024));
+static PF_CPU_MAX: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| std::env::var("STRATA_PF_CPU_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(2048));
 
 fn pf_shrink() -> bool { std::env::var("STRATA_PF_SHRINK").map_or(true, |v| v != "0") }
 
@@ -821,7 +821,7 @@ impl GpuModel<'_> {
             Ok(at(l.hr))
         };
         let sx = if dense.is_some() { 0 } else { SAME_X };
-        // Fork P2: a short prompt (at most `STRATA_PF_CPU_MAX` rows, default 1024) computes part of its missed experts
+        // Fork P2: a short prompt (at most `STRATA_PF_CPU_MAX` rows, default 2048: the crossover measured on Qwen4 35B-A3B, 3070, chunk 4096) computes part of its missed experts
         // on the CPU even without --prefill-cpu. Its few rows touch nearly every expert of a layer, and staging each
         // missed one over the link costs the same as for a whole chunk: a ~110-token follow-up spent ~430 ms there.
         // Longer prompts keep the GPU-only default (--prefill-cpu made a 17k prompt ~12 % slower).
