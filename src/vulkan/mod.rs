@@ -1216,9 +1216,11 @@ impl Backend for Vk {
 
     fn memset(&self, dst: &Buf) -> anyhow::Result<()> {
         let mut st = self.0.st();
-        let (b, _) = st.find(dst.addr(), dst.len())?;
+        let (b, off) = st.find(dst.addr(), dst.len())?;
         let cb = self.0.cb(&mut st)?;
-        unsafe { self.0.dev.cmd_fill_buffer(cb, b, 0, vk::WHOLE_SIZE, 0) };
+        // Only `dst`'s bytes: a view of part of a buffer (the prefill slab's lent experts) keeps the rest.
+        let size = if dst.len() % 4 == 0 { dst.len() as u64 } else { vk::WHOLE_SIZE };
+        unsafe { self.0.dev.cmd_fill_buffer(cb, b, off, size, 0) };
         self.0.barrier(cb, false);
         Ok(())
     }
