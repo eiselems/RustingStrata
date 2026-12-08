@@ -678,6 +678,15 @@ pub fn cfg(grid: (u32, u32), block: u32, smem: u32) -> LaunchConfig {
 static QSA_SCORE_OLD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("STRATA_QSA_SCORE").is_ok_and(|v| v == "old"));
 /// Fork L1: `STRATA_QSA_DEC_GRID` = CTAs of a decode/verify step's `qsa_score` (default 4 an SM).
 static QSA_DEC_GRID: std::sync::LazyLock<Option<usize>> = std::sync::LazyLock::new(|| std::env::var("STRATA_QSA_DEC_GRID").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0 && n <= 4096));
+/// Fork S3: `STRATA_ROUTE_BIAS=L` (decode and verify routing only; prefill routes exactly): experts the cache holds get
+/// L * (max - min of the token's router logits) added before the top-k, so a near-tie goes to a resident expert. The
+/// weights stay the router's. `inf` = 1000 = residents only whenever k of them exist. 0 or unset = exact routing.
+static ROUTE_BIAS: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| match std::env::var("STRATA_ROUTE_BIAS").ok().as_deref().map(str::trim) {
+    Some("inf") => 1000.0,
+    Some(v) => v.parse::<f32>().ok().filter(|b| b.is_finite() && *b >= 0.0).unwrap_or(0.0),
+    None => 0.0,
+});
+pub fn route_bias() -> f32 { *ROUTE_BIAS }
 /// Fork L1: `STRATA_QSA_SELECT=old`: `qsa_select` on the gather path too, instead of `qsa_select_g`.
 static QSA_SELECT_OLD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("STRATA_QSA_SELECT").is_ok_and(|v| v == "old"));
 static SYNC_EACH: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_CUDA_SYNC").is_some());
@@ -2345,7 +2354,10 @@ impl Backend for Gpu {
 
     fn moe_route(&self, p: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, sigmoid: bool, hid: u64, hmin: i32) -> anyhow::Result<()> {
         anyhow::ensure!(n <= 512 && k <= 32, "moe_route: {n} experts, top {k}");
-        launch!(self, "moe_route", cfg((1, 1), 256, 0), p, n as i32, k as i32, extra_scale, table, ids, wts, slots, wh, h, mb, nh as i32, h_off as i32, step, t as i32, pid, sigmoid as i32, hid, hmin);
+        // Fork S3: cache-aware routing (`STRATA_ROUTE_BIAS`); the unbiased ids go to the mailbox for `ExpertCache::record`.
+        let bias = route_bias();
+        let raw_off = if bias != 0.0 && mb != 0 { crate::cpu_worker::Mailbox::new(k, nh).raw as i32 } else { 0 };
+        launch!(self, "moe_route", cfg((1, 1), 256, 0), p, n as i32, k as i32, extra_scale, table, ids, wts, slots, wh, h, mb, nh as i32, h_off as i32, step, t as i32, pid, sigmoid as i32, hid, hmin, bias, raw_off);
         Ok(())
     }
 
@@ -2393,7 +2405,9 @@ impl Backend for Gpu {
     fn moe_combine(&self, x: u64, ye: u64, w: u64, k: usize, sh: u64, sg: u64, mb: u64, y_off: usize, step: u64, slots: u64, n: usize, t: usize) -> anyhow::Result<()> {
         let mut c = Self::grid(n);
         c.grid_dim.1 = t as u32;
-        launch!(self, "moe_combine", c, x, ye, w, k as i32, sh, sg, mb, y_off as i32, step, slots, n as i32);
+        // Fork S2: the per-token scales the CPU worker wrote (`cpu_worker::tail_renorm`), 0 = none.
+        let s_off = if mb != 0 && crate::cpu_worker::tail_renorm() { crate::cpu_worker::Mailbox::new(k, n).sc as i32 } else { 0 };
+        launch!(self, "moe_combine", c, x, ye, w, k as i32, sh, sg, mb, y_off as i32, step, slots, n as i32, s_off);
         Ok(())
     }
 }

@@ -6176,18 +6176,82 @@ extern "C" __global__ void router_topk(const float* p, int n, int k, float extra
 // such expert is computed on the GPU from host memory (moe_gemv over the pinned weights, `GpuModel::host_exp`): hid
 // holds its id (-1 elsewhere), wh its weight as for a hit, and the mailbox slot -2, which the CPU worker skips. hmin
 // >= 2 leaves the CPU at least one expert, so the request and the combine's wait stay as they are.
+// Fork S3 (cache-aware routing, as PSR's Cache-Prior / CECAR's cache bonus): topk_warp on the logits plus
+// bias * (max - min of this token's logits) for each expert the cache table holds (table[i] >= 0). The weights stay
+// the unbiased scores of the chosen experts, normalized over them as topk_warp does. rid gets lane j's unbiased
+// top-k id (topk_warp's choice), for the cache statistics. bias >= 1000: residents first whenever k of them exist.
+__device__ __forceinline__ unsigned ord_key(float f) {
+    unsigned b = __float_as_uint(f);
+    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+__device__ void topk_warp_bias(const float* p, int n, int k, float extra_scale, int lane, const int* table, float bias,
+                               int& id, float& w, int& rid, int sigmoid) {
+    float z[TOPK_R], v[TOPK_R];
+    unsigned res = 0;
+    float zmax = __int_as_float(0xff800000), zmin = __int_as_float(0x7f800000);
+#pragma unroll
+    for (int r = 0; r < TOPK_R; r++) {
+        int i = lane + 32 * r;
+        z[r] = i < n ? p[i] : __int_as_float(0xff800000);
+        if (i < n) { zmax = fmaxf(zmax, z[r]); zmin = fminf(zmin, z[r]); if (table[i] >= 0) res |= 1u << r; }
+    }
+    zmax = warp_max(zmax); zmin = warp_min(zmin);
+    if (sigmoid) {
+#pragma unroll
+        for (int r = 0; r < TOPK_R; r++) v[r] = 1.0f / (1.0f + expf(-z[r]));
+    } else {
+        float s = 0.0f;
+#pragma unroll
+        for (int r = 0; r < TOPK_R; r++) { v[r] = lane + 32 * r < n ? expf(z[r] - zmax) : 0.0f; s += v[r]; }
+        s = warp_sum(s);
+#pragma unroll
+        for (int r = 0; r < TOPK_R; r++) v[r] /= s;
+    }
+    float add = bias * (zmax - zmin);
+    unsigned taken = 0, taken_raw = 0;
+    float sum = 0.0f, mine = 0.0f;
+    id = 0; rid = 0;
+    for (int j = 0; j < k; j++) {
+        // Biased choice: key on z + add for residents; ties to the lowest index.
+        unsigned bk = 0, bi = 0xffffffffu, rk = 0, ri = 0xffffffffu;
+        float bvl = 0.0f;
+#pragma unroll
+        for (int r = 0; r < TOPK_R; r++) {
+            unsigned i = lane + 32 * r;
+            if (i >= (unsigned)n) continue;
+            unsigned key = ord_key((res >> r & 1) ? z[r] + add : z[r]);
+            if (!(taken >> r & 1) && key > bk) { bk = key; bi = i; bvl = v[r]; }
+            unsigned keyr = __float_as_uint(v[r]) + 1;  // topk_warp's own key (v >= 0)
+            if (!(taken_raw >> r & 1) && keyr > rk) { rk = keyr; ri = i; }
+        }
+        unsigned mk = warp_max_u(bk);
+        unsigned wi = warp_min_u(bk == mk ? bi : 0xffffffffu);
+        float bv = __shfl_sync(0xffffffffu, bvl, wi & 31);
+        if ((wi & 31) == lane) taken |= 1u << (wi >> 5);
+        unsigned mr = warp_max_u(rk);
+        unsigned wr = warp_min_u(rk == mr ? ri : 0xffffffffu);
+        if ((wr & 31) == lane) taken_raw |= 1u << (wr >> 5);
+        if (lane == j) { id = wi; mine = bv; rid = wr; }
+        sum += bv;
+    }
+    float scale = 1.0f / fmaxf(sum, 6.103515625e-5f);
+    if (extra_scale != 0.0f) scale *= extra_scale;
+    w = mine * scale;
+}
 extern "C" __global__ void moe_route(const float* p, int n, int k, float extra_scale, const int* table, int* ids,
                                      float* wts, int* slots, float* wh, const float* h, unsigned int* mb, int nh,
-                                     int h_off, const int* step, int T, int* pid, int sigmoid, int* hid, int hmin) {
+                                     int h_off, const int* step, int T, int* pid, int sigmoid, int* hid, int hmin,
+                                     float bias, int raw_off) {
     __shared__ int miss;
     int lane = threadIdx.x & 31, kt = k * T;
     unsigned int seq = step[1];
     if (threadIdx.x == 0) miss = 0;
     __syncthreads();
     for (int t = threadIdx.x >> 5; t < T; t += blockDim.x >> 5) {
-        int id;
+        int id, rid;
         float w;
-        topk_warp(p + (size_t)t * n, n, k, extra_scale, lane, id, w, sigmoid);
+        if (bias != 0.0f) topk_warp_bias(p + (size_t)t * n, n, k, extra_scale, lane, table, bias, id, w, rid, sigmoid);
+        else { topk_warp(p + (size_t)t * n, n, k, extra_scale, lane, id, w, sigmoid); rid = id; }
         int s = lane < k ? table[id] : 0;
         unsigned missed = __ballot_sync(0xffffffffu, lane < k && s < 0);
         int host = hid && hmin > 0 && __popc(missed) >= hmin ? 31 - __clz(missed) : -1;
@@ -6196,6 +6260,7 @@ extern "C" __global__ void moe_route(const float* p, int n, int k, float extra_s
             ids[o] = id; wts[o] = w; slots[o] = s; wh[o] = s >= 0 || lane == host ? w : 0.0f;
             if (hid) hid[o] = lane == host ? id : -1;
             if (mb) { mb[32 + o] = id; mb[32 + kt + o] = __float_as_uint(w); mb[32 + 2 * kt + o] = lane == host ? -2 : s; }
+            if (mb && raw_off) mb[raw_off + o] = rid;
             if (pid && t == T - 1) pid[lane] = id;
             if (s < 0) miss = 1;
         }
@@ -6236,7 +6301,7 @@ extern "C" __global__ void moe_prefetch(const int* ids, int k, const int* table,
 // grid.y = token: x, ye, w, slots, sh, sg and the CPU result advance by one token's worth.
 extern "C" __global__ void moe_combine(float* x, const float* ye, const float* w, int k, const float* sh,
                                        const float* sg, const unsigned int* mb, int y_off, const int* step,
-                                       const int* slots, int n) {
+                                       const int* slots, int n, int s_off) {
     unsigned int seq = step[1];
     int tk = blockIdx.y;
     // Every pointer offset is size_t. On sm_120 (NVRTC 13.0) compute-sanitizer showed a read through a pointer cut
@@ -6262,7 +6327,11 @@ extern "C" __global__ void moe_combine(float* x, const float* ye, const float* w
     if (i >= n) return;
     float y = 0.0f;
     for (int j = 0; j < k; j++) if (w[j] != 0.0f) y += w[j] * ye[(size_t)j * n + i];
-    if (miss) y += __uint_as_float(((volatile const unsigned int*)mb)[y_off + i]);
+    if (miss) {
+        y += __uint_as_float(((volatile const unsigned int*)mb)[y_off + i]);
+        // Fork S2: the worker's renormalization of a token that dropped CPU picks (--tail-skip + STRATA_TAIL_RENORM).
+        if (s_off) y *= __uint_as_float(((volatile const unsigned int*)mb)[s_off + tk]);
+    }
     if (sh) y += (sg ? sigmoid(sg[0]) : 1.0f) * sh[i];
     x[i] += y;
 }

@@ -84,13 +84,39 @@ pub fn tail_skip_report() -> Option<String> {
 
 /// Per layer: ids, weights and slots for up to TMAX tokens of `k` entries (token t at t * k; the three arrays are
 /// each NTOK * k long), then TMAX activations of `n` floats at `h` and TMAX results at `y`.
-pub struct Mailbox { pub k: usize, pub n: usize, pub h: usize, pub y: usize, pub stride: usize }
+/// Fork: `sc` holds TMAX per-token scales of the routed sum (`STRATA_TAIL_RENORM`), `raw` TMAX * k unbiased top-k ids
+/// (`STRATA_ROUTE_BIAS`, for the expert cache's statistics), both between the routing words and `h`.
+pub struct Mailbox { pub k: usize, pub n: usize, pub sc: usize, pub raw: usize, pub h: usize, pub y: usize, pub stride: usize }
 
 impl Mailbox {
     pub fn new(k: usize, n: usize) -> Mailbox {
-        let h = (IDS + 3 * TMAX * k).next_multiple_of(16);
-        Mailbox { k, n, h, y: h + TMAX * n, stride: (h + 2 * TMAX * n).next_multiple_of(16) }
+        let sc = IDS + 3 * TMAX * k;
+        let raw = sc + TMAX;
+        let h = (raw + TMAX * k).next_multiple_of(16);
+        Mailbox { k, n, sc, raw, h, y: h + TMAX * n, stride: (h + 2 * TMAX * n).next_multiple_of(16) }
     }
+}
+
+/// Fork S2: `STRATA_TAIL_RENORM=1` with `--tail-skip`: the routed sum of a token that dropped CPU picks is scaled by
+/// (sum of its k weights) / (sum of the kept ones), as ACE and CECAR renormalize, instead of losing the dropped mass.
+/// CUDA only (its `moe_combine` reads the scale); the worker writes the scales either way.
+pub fn tail_renorm() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("STRATA_TAIL_RENORM").is_ok_and(|v| v == "1"));
+    *ON && TAIL_SKIP.load(Ordering::Relaxed) > 0
+}
+
+/// Per token of a request: (sum of its k weights) / (sum of the ones that run), 1 when nothing was dropped. `v` and
+/// `keep` as in `tail_keep`; a dropped pick is a CPU pick (slot -1) with keep false.
+pub fn renorm_scales(v: &[u32], kt: usize, k: usize, keep: &[bool]) -> Vec<f32> {
+    (0..kt / k).map(|t| {
+        let (mut all, mut gone) = (0f32, 0f32);
+        for j in t * k..(t + 1) * k {
+            let w = f32::from_bits(v[kt + j]);
+            all += w;
+            if v[2 * kt + j] as i32 == -1 && !keep[j] { gone += w; }
+        }
+        if gone > 0.0 && all - gone > 0.0 { all / (all - gone) } else { 1.0 }
+    }).collect()
 }
 
 pub struct CpuWorker {
@@ -174,6 +200,11 @@ impl CpuWorker {
                     unsafe { read_wc(at(IDS), &mut route_words) };
                     let v = &route_words;
                     let keep = tail_select(v, kt, k);
+                    if tail_renorm() {
+                        for (t, sc) in renorm_scales(v, kt, k, &keep).into_iter().enumerate() {
+                            unsafe { at(lay.sc + t).write_volatile(sc.to_bits()) };
+                        }
+                    }
                     // Slot -1: the CPU's (-2: the GPU reads it from host memory, the host share; >= 0: in VRAM).
                     if let Some(pre) = &pre {
                         let missed: Vec<_> = (0..kt).filter(|&j| v[2 * kt + j] as i32 == -1 && keep[j]).map(|j| v[j] as usize).collect();
@@ -252,6 +283,16 @@ impl CpuWorker {
         let mut v = vec![0u32; (3 * k).next_multiple_of(4)];
         unsafe { read_wc((self.host as *const u32).add(b + IDS), &mut v) };
         (0..k).map(|j| (v[j] as i32, f32::from_bits(v[k + j]), v[2 * k + j] as i32)).collect()
+    }
+
+    /// Fork S3: the unbiased top-k ids `moe_route` wrote beside a biased routing (`STRATA_ROUTE_BIAS`), NTOK * k.
+    pub fn raw_ids(&self, il: usize) -> Vec<i32> {
+        let b = il * self.layout.stride;
+        let rd = |o: usize| unsafe { (self.host as *const u32).add(b + o).read_volatile() };
+        let k = self.layout.k * (rd(NTOK) as usize).clamp(1, TMAX);
+        let mut v = vec![0u32; k.next_multiple_of(4)];
+        unsafe { read_wc((self.host as *const u32).add(b + self.layout.raw), &mut v) };
+        v[..k].iter().map(|&x| x as i32).collect()
     }
 
     /// The first layer whose combine gave up waiting (verdict 2) in the last request: the layers before it ran.
@@ -425,6 +466,19 @@ mod tests {
         let mut v = vec![0u32; 3 * kt];
         for (j, &(e, w, s)) in picks.iter().enumerate() { (v[j], v[kt + j], v[2 * kt + j]) = (e, w.to_bits(), s as u32); }
         v
+    }
+
+    #[test]
+    fn renorm_scales_restore_the_dropped_mass() {
+        // One token, k 4: ids, weights 0.4 0.3 0.2 0.1, slots: GPU, CPU, CPU, CPU; the last two dropped.
+        let mut v = vec![0u32; 12];
+        for (j, w) in [0.4f32, 0.3, 0.2, 0.1].iter().enumerate() { v[4 + j] = w.to_bits(); }
+        for (j, s) in [0i32, -1, -1, -1].iter().enumerate() { v[8 + j] = *s as u32; }
+        let s = super::renorm_scales(&v, 4, 4, &[true, true, false, false]);
+        assert!((s[0] - 1.0 / 0.7).abs() < 1e-6, "{s:?}");
+        assert_eq!(super::renorm_scales(&v, 4, 4, &[true; 4]), vec![1.0]);
+        // A dropped GPU pick cannot happen; a keep of false on a slot >= 0 does not count.
+        assert_eq!(super::renorm_scales(&v, 4, 4, &[false, true, true, true]), vec![1.0]);
     }
 
     #[test]

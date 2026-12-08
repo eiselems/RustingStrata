@@ -1753,7 +1753,7 @@ impl Backend for Gpu {
         let _ = (hid, hmin);
         anyhow::ensure!(n <= 512 && k <= 32, "moe_route: {n} experts, top {k}");
         launch!(self, "moe_route", cfg((1, 1), 256, 0), p, n as i32, k as i32, extra_scale, table, ids, wts, slots, wh, h, mb,
-                nh as i32, h_off as i32, step, t as i32, pid, sigmoid as i32, 0u64, 0i32);
+                nh as i32, h_off as i32, step, t as i32, pid, sigmoid as i32, 0u64, 0i32, 0f32, 0i32);
         Ok(())
     }
 
@@ -1763,7 +1763,7 @@ impl Backend for Gpu {
     fn moe_combine(&self, x: u64, ye: u64, w: u64, k: usize, sh: u64, sg: u64, mb: u64, y_off: usize, step: u64, slots: u64, n: usize, t: usize) -> anyhow::Result<()> {
         let mut c = Self::grid(n);
         c.grid_dim.1 = t as u32;
-        launch!(self, "moe_combine", c, x, ye, w, k as i32, sh, sg, mb, y_off as i32, step, slots, n as i32);
+        launch!(self, "moe_combine", c, x, ye, w, k as i32, sh, sg, mb, y_off as i32, step, slots, n as i32, 0i32);
         Ok(())
     }
 }

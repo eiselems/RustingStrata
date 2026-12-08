@@ -4621,6 +4621,7 @@ impl<'a> GpuModel<'a> {
         let k = self.m.cfg.n_expert_used;
         // Fork F7: the swaps uploaded beside the forward that just finished go into the tables.
         if let Some(c) = self.cache.as_mut() { c.commit_swaps(self.m, &*self.gpu)?; }
+        let raw = crate::cuda::route_bias() != 0.0 && self.gpu.name() == "cuda";
         if let (Some(cache), Some(w)) = (self.cache.as_mut(), self.worker.as_ref()) {
             for il in self.first..self.first + self.layers.len() {
                 if cache.layer(il).is_none() { continue; }
@@ -4633,7 +4634,9 @@ impl<'a> GpuModel<'a> {
                 self.hits += hits;
                 self.misses += misses;
                 debug_assert!(misses == 0 || !cache.fully_resident(), "a missed expert in a fully resident cache");
-                cache.record(il, &r.iter().map(|x| x.0).collect::<Vec<_>>());
+                // Fork S3: under a cache-biased routing the statistics take the router's own top-k (PSR does the same),
+                // or the cache would only learn its own bias and never take in an expert the model wants.
+                if raw { cache.record(il, &w.raw_ids(il)); } else { cache.record(il, &r.iter().map(|x| x.0).collect::<Vec<_>>()); }
             }
             self.cpu_time = w.busy();
             // No swap can be beneficial with no miss: `adapt` would only scan all 10240 entries (R2).
