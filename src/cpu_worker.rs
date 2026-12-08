@@ -91,7 +91,7 @@ pub struct Mailbox { pub k: usize, pub n: usize, pub sc: usize, pub raw: usize, 
 impl Mailbox {
     pub fn new(k: usize, n: usize) -> Mailbox {
         let sc = IDS + 3 * TMAX * k;
-        let raw = sc + TMAX;
+        let raw = (sc + TMAX).next_multiple_of(4);  // read_wc streams 16-byte aligned loads
         let h = (raw + TMAX * k).next_multiple_of(16);
         Mailbox { k, n, sc, raw, h, y: h + TMAX * n, stride: (h + 2 * TMAX * n).next_multiple_of(16) }
     }
@@ -466,6 +466,19 @@ mod tests {
         let mut v = vec![0u32; 3 * kt];
         for (j, &(e, w, s)) in picks.iter().enumerate() { (v[j], v[kt + j], v[2 * kt + j]) = (e, w.to_bits(), s as u32); }
         v
+    }
+
+    #[test]
+    fn mailbox_regions_read_by_read_wc_are_16_byte_aligned() {
+        // read_wc streams aligned 16-byte loads (_mm_stream_load_si128): a region it reads at a word offset that is
+        // not a multiple of 4 faults (S3's first raw-id region did, SIGSEGV in raw_ids).
+        for k in [1, 2, 6, 8, 10, 16] {
+            let m = super::Mailbox::new(k, 2048);
+            for (name, off) in [("ids", super::IDS), ("raw", m.raw), ("h", m.h), ("y", m.y), ("stride", m.stride)] {
+                assert_eq!(off % 4, 0, "k {k}: {name} at word {off}");
+            }
+            assert!(m.sc + super::TMAX <= m.raw && m.raw + super::TMAX * k <= m.h, "k {k}: regions overlap");
+        }
     }
 
     #[test]
