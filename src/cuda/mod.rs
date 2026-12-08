@@ -1732,7 +1732,7 @@ impl Backend for Gpu {
         c.grid_dim.2 = 2;
         let kn = k1.replacen("gemv", "gemvn", 1);
         launch!(self, &kn, c, a.ptr, x, xs as i32, ya, a.rows as i32, a.rows as i32, ncols, rpw, nt as i32, xq,
-            b.ptr as i64 - a.ptr as i64, yb as i64 - ya as i64, -(b.rows as i32), sc, b.scale);
+            b.ptr as i64 - a.ptr as i64, yb as i64 - ya as i64, -(b.rows as i32), sc, b.scale, (nt * a.cols) as i64);
         Ok(true)
     }
 
