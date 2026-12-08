@@ -135,7 +135,9 @@ const QSA_ROWS: usize = 64;
 /// because real serve traffic mixes sizes and only the below-8K request keeps the sweep. `STRATA_QSA_GATHER=N` moves
 /// it and `STRATA_QSA_GATHER=0` turns it off, keeping the same binary as the A/B instrument. Only a backend whose
 /// `has_qsa_gather` is true (HIP) uses it at all; Vulkan has no gather kernel and keeps the sweep at every depth.
-const QSA_GATHER_MIN: usize = 8 * 1024;
+/// Fork: 32K on CUDA (RTX 3070, Qwen4 128K: the gather chunk costs ~870 ms at any depth, the sweep 416 ms at 12K and
+/// 1014 ms at 37K; 120K prefill 1346 t/s from 8K, 1479 t/s from 32K).
+const QSA_GATHER_MIN: usize = 32 * 1024;
 
 struct Shared { gate_inp: Option<GpuTensor>, gate: GpuTensor, up: GpuTensor, down: GpuTensor }
 
