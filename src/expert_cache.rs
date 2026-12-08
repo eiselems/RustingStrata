@@ -956,7 +956,7 @@ mod tests {
         })).collect();
         let mut c = ExpertCache {
             pools: vec![], specs: vec![], full: (0, 0), layers, n_expert: 4, counts: vec![0.0; 8], long: vec![0.0; 8],
-            prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, swaps: 0, mapped: true,
+            prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, swaps: 0, mapped: true, lend: None, defer: false, pend: Vec::new(), up: Vec::new(),
         };
         assert!(c.mapped());
         assert!(c.fully_resident());
