@@ -1062,7 +1062,7 @@ impl GpuModel<'_> {
                     // project and pool them (region c is free after kv_store), and skip the rest as above.
                     if il == c.n_layer && !*MTP_FILL_FULL && let (Some(a), Some(b)) = (qsa, &self.qsa) {
                         g.gemm_dense(&a.kp, t, h, ne, at(l.c), super::QSA_D, 0)?;
-                        g.qsa_pool(at(l.c), b.ring[self.cur].addr() + a.ring, a.pool[self.cur].addr(), a.kn.ptr, step, t, c.n_rot, c.rope_base, eps)?;
+                        g.qsa_pool(at(l.c), b.ring[self.cur].addr() + a.ring, a.pool[self.cur].addr(), a.kn.ptr, step, t, c.n_rot, c.rope_base, eps, kd)?;
                         g.kick()?;
                         continue;
                     }

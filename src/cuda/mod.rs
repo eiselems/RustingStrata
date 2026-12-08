@@ -21,8 +21,8 @@ pub(crate) const QTYPES: [GgmlType; 30] = {
 /// Fork H1: GPU top-k (`topk_rows`): blocks per row, candidates per row.
 pub(crate) const TOPK_PARTS: usize = 64;
 pub(crate) const TOPK_K: usize = 64;
-pub(crate) const KERNELS: [&str; 94] = [
-    "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_merge", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
+pub(crate) const KERNELS: [&str; 96] = [
+    "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_t", "qsa_select", "qsa_select_g", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_merge", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16",
     "hc_silu", "hc_mix", "hc_write", "ple_gate", "ple_conv", "dflash2_conv", "hadamard",
@@ -674,6 +674,12 @@ pub fn cfg(grid: (u32, u32), block: u32, smem: u32) -> LaunchConfig {
 /// Launch kernel `$name` with `cfg`; every argument is evaluated into a local so the builder can borrow it.
 /// `STRATA_CUDA_SYNC`: wait for every kernel right after its launch, so a device error (reported at the next sync
 /// otherwise) names the kernel that raised it. Debugging only: no graphs, and every launch pays a stream sync.
+/// Fork L1: `STRATA_QSA_SCORE=old`: the per-8-rows `qsa_score` for prefill chunks too, instead of the tiled `qsa_score_t`.
+static QSA_SCORE_OLD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("STRATA_QSA_SCORE").is_ok_and(|v| v == "old"));
+/// Fork L1: `STRATA_QSA_DEC_GRID` = CTAs of a decode/verify step's `qsa_score` (default 4 an SM).
+static QSA_DEC_GRID: std::sync::LazyLock<Option<usize>> = std::sync::LazyLock::new(|| std::env::var("STRATA_QSA_DEC_GRID").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0 && n <= 4096));
+/// Fork L1: `STRATA_QSA_SELECT=old`: `qsa_select` on the gather path too, instead of `qsa_select_g`.
+static QSA_SELECT_OLD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("STRATA_QSA_SELECT").is_ok_and(|v| v == "old"));
 static SYNC_EACH: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_CUDA_SYNC").is_some());
 
 /// `attn_host`: tokens and floats a token (nh * (hd + 2)) its mapped staging holds; queries, partials and positions,
@@ -2193,9 +2199,24 @@ impl Backend for Gpu {
         let prof = crate::gpu_model::pf_prof::active();
         if prof { self.wait()?; }
         let t0 = std::time::Instant::now();
-        launch!(self, "qsa_score", cfg((64, rows.div_ceil(8) as u32), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
+        // Fork L1: decode and verify steps (a few rows) keep the per-8-rows kernel, on a wider grid: a step's score is a
+        // memory-bound read of the whole pool (8 MB at 64K), and 64 CTAs (~1.4 an SM) left bandwidth unused. The kernel
+        // strides blocks by gridDim.x, so any width is exact. 4 CTAs an SM: 59.7 -> 42.3 us a call at 120K (RTX 3070).
+        // Prefill chunks (16+ rows) take the tiled qsa_score_t (upstream PR #244), each key read once a tile.
+        if *QSA_SCORE_OLD || rows < 16 {
+            let gx = if rows < 16 { QSA_DEC_GRID.unwrap_or(4 * self.sms) as u32 } else { 64 };
+            launch!(self, "qsa_score", cfg((gx, rows.div_ceil(8) as u32), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
+        } else {
+            launch!(self, "qsa_score_t", cfg((4 * self.sms as u32, 1), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
+        }
         if prof { self.wait()?; crate::gpu_model::pf_prof::add_score(t0.elapsed().as_secs_f64()); }
-        launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32, win as i32);
+        // Fork L1: the gather path's cell lists (mw = 0) of a prefill chunk take qsa_select_g (upstream PR #244); it knows
+        // no K/V window, so a windowed layer keeps qsa_select. Decode keeps qsa_select too (select_g 2.5x slower there).
+        if mw == 0 && win == 0 && !*QSA_SELECT_OLD && rows >= 16 {
+            launch!(self, "qsa_select_g", cfg((rows as u32, 1), 512, 0), score, sel, step, r0 as i32, nbs as i32, top as i32, sst as i32);
+        } else {
+            launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32, win as i32);
+        }
         Ok(())
     }
 

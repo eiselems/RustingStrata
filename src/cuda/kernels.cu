@@ -7507,6 +7507,158 @@ extern "C" __global__ void __launch_bounds__(1024) qsa_select(const float* score
     }
 }
 
+// Fork L1 (ported from upstream PR #244, not in 1.7.0): tiled score and gather-path select for prefill chunks.
+// Tiled qsa_score (same inputs and output as qsa_score; STRATA_QSA_SCORE=old keeps that one). grid = (G, 1), block = 256:
+// a CTA scores tiles of 64 pooled blocks (b0 = 64 * blockIdx.x, + 64 * G, ...) against all `rows` (<= 64) query rows, the
+// 4 * rows query vectors and the 64 keys staged through shared memory 16 dimensions at a time, so each key is read once a
+// tile for every row instead of once per 8 rows. Thread (rg, bg) = (tid / 16, tid % 16) holds rows 4rg .. 4rg + 3 (all
+// QSA_H heads) against blocks b0 + 4bg .. + 3: 64 fp32 accumulators. Head sums, relu and the causal / dense skips as qsa_score.
+#define QST_B 64
+#define QST_K 16
+extern "C" __global__ void __launch_bounds__(256) qsa_score_t(const float* q, const float* pool, float* score, const int* step,
+                                                              int r0, int rows, int nbs, int top) {
+    __shared__ __align__(16) float qs[QST_K][64 * QSA_H];
+    __shared__ __align__(16) float ks[QST_K][QST_B];
+    int tid = threadIdx.x, rg = tid >> 4, bg = tid & 15, p0 = step[0] + r0;
+    int nbm = (p0 + rows) / 4;
+    if (nbm <= top) return;
+    const float sc = 1.0f / sqrtf((float)QSA_D);
+    for (int b0 = blockIdx.x * QST_B; b0 < nbm; b0 += gridDim.x * QST_B) {
+        float acc[4][QSA_H][4];
+#pragma unroll
+        for (int i = 0; i < 4; i++)
+#pragma unroll
+            for (int h = 0; h < QSA_H; h++)
+#pragma unroll
+                for (int j = 0; j < 4; j++) acc[i][h][j] = 0.0f;
+        for (int d0 = 0; d0 < QSA_D; d0 += QST_K) {
+            // Q: 64 rows * QSA_H vectors of QST_K floats = 1024 float4 slots... 256 vectors * 4 float4: 4 per thread.
+#pragma unroll
+            for (int u = 0; u < 4; u++) {
+                int idx = u * 256 + tid, v = idx >> 2, c4 = idx & 3;  // vector v = row * QSA_H + head
+                float4 x = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (v / QSA_H < rows) x = *(const float4*)(q + (size_t)v * QSA_D + d0 + 4 * c4);
+                qs[4 * c4 + 0][v] = x.x; qs[4 * c4 + 1][v] = x.y; qs[4 * c4 + 2][v] = x.z; qs[4 * c4 + 3][v] = x.w;
+            }
+            {
+                int b = tid >> 2, c4 = tid & 3;
+                float4 x = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (b0 + b < nbm) x = *(const float4*)(pool + (size_t)(b0 + b) * QSA_D + d0 + 4 * c4);
+                ks[4 * c4 + 0][b] = x.x; ks[4 * c4 + 1][b] = x.y; ks[4 * c4 + 2][b] = x.z; ks[4 * c4 + 3][b] = x.w;
+            }
+            __syncthreads();
+#pragma unroll
+            for (int kk = 0; kk < QST_K; kk++) {
+                float4 kv = *(const float4*)&ks[kk][4 * bg];
+                float kr[4] = {kv.x, kv.y, kv.z, kv.w};
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    float4 qv = *(const float4*)&qs[kk][(4 * rg + i) * QSA_H];
+                    float qr[4] = {qv.x, qv.y, qv.z, qv.w};
+#pragma unroll
+                    for (int h = 0; h < QSA_H; h++)
+#pragma unroll
+                        for (int j = 0; j < 4; j++) acc[i][h][j] = fmaf(qr[h], kr[j], acc[i][h][j]);
+                }
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            int r = 4 * rg + i;
+            if (r >= rows) continue;
+            int nb = (p0 + r + 1) / 4;
+            if (nb <= top) continue;
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                int b = b0 + 4 * bg + j;
+                if (b >= nb) continue;
+                float s = 0.0f;
+#pragma unroll
+                for (int h = 0; h < QSA_H; h++) s += fmaxf(acc[i][h][j], 0.0f);
+                score[(size_t)r * nbs + b] = s * sc;
+            }
+        }
+    }
+}
+
+// Exclusive prefix sum over a block of any whole number of warps (<= 1024 threads); `tot` gets the total.
+__device__ int block_scan_n(int v, int* tot) {
+    __shared__ int ws2[32];
+    int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5, x = v;
+    for (int o = 1; o < 32; o <<= 1) { int y = __shfl_up_sync(0xffffffff, x, o); if (lane >= o) x += y; }
+    __syncthreads();
+    if (lane == 31) ws2[w] = x;
+    __syncthreads();
+    if (w == 0) {
+        int s = lane < nw ? ws2[lane] : 0;
+        for (int o = 1; o < 32; o <<= 1) { int y = __shfl_up_sync(0xffffffff, s, o); if (lane >= o) s += y; }
+        if (lane < nw) ws2[lane] = s;
+    }
+    __syncthreads();
+    *tot = ws2[nw - 1];
+    return x - v + (w ? ws2[w - 1] : 0);
+}
+
+// qsa_select for the gather path only (mw = 0: cell lists), same output as qsa_select (STRATA_QSA_SELECT=old keeps
+// that one). grid = rows, block = 512 (two or three rows an SM at once instead of one). The radix passes read the row
+// coalesced (element it * 512 + tid) and add to the histogram once per distinct bin of a warp (__match_any_sync)
+// instead of once per element: most scores share their top byte. The ordered compaction walks the row in coalesced
+// tiles with a block scan per tile instead of one strided chunk per thread.
+extern "C" __global__ void __launch_bounds__(512) qsa_select_g(const float* score, int* sel, const int* step, int r0, int nbs,
+                                                               int top, int sst) {
+    int r = blockIdx.x, pos = step[0] + r0 + r, nb = (pos + 1) / 4, tid = threadIdx.x, lane = tid & 31;
+    const unsigned* u = (const unsigned*)score + (size_t)r * nbs;  // scores are >= +0: their bits order as the values
+    sel += (size_t)r * sst;
+    if (nb <= top) {
+        if (tid == 0) sel[0] = -1;
+        return;
+    }
+    __shared__ int hist[256];
+    __shared__ unsigned sthr;
+    __shared__ int skk;
+    unsigned thr = 0, hi = 0;
+    int kk = top;
+    int nloop = (nb + blockDim.x - 1) / blockDim.x;
+    for (int sh = 24; sh >= 0; sh -= 8) {
+        for (int i = tid; i < 256; i += blockDim.x) hist[i] = 0;
+        __syncthreads();
+        for (int it = 0; it < nloop; it++) {
+            int i = it * blockDim.x + tid;
+            unsigned v = i < nb ? u[i] : 0u;
+            bool in = i < nb && (v & hi) == thr;
+            int bin = in ? (int)((v >> sh) & 255u) : -1;
+            unsigned m = __match_any_sync(0xffffffffu, bin);
+            if (in && lane == __ffs(m) - 1) atomicAdd(&hist[bin], __popc(m));
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int bin = 255;
+            for (; bin > 0 && kk > hist[bin]; bin--) kk -= hist[bin];
+            sthr = thr | (unsigned)bin << sh; skk = kk;
+        }
+        __syncthreads();
+        thr = sthr; kk = skk; hi |= 255u << sh;
+        __syncthreads();
+    }
+    int base = 0, eqbase = 0;
+    for (int it = 0; it < nloop; it++) {
+        int i = it * blockDim.x + tid;
+        unsigned v = i < nb ? u[i] : 0u;
+        int g = i < nb && v > thr, e = i < nb && v == thr, tg, te;
+        int pg = block_scan_n(g, &tg);
+        int pe = block_scan_n(e, &te);
+        int eqr = eqbase + pe;
+        if (g || (e && eqr < kk)) {
+            int o = base + pg + min(eqr, kk);
+            for (int m = 0; m < 4; m++) sel[1 + 4 * o + m] = 4 * i + m;
+        }
+        base += tg; eqbase += te;
+    }
+    for (int p = 4 * nb + tid; p <= pos; p += blockDim.x) sel[1 + 4 * top + p - 4 * nb] = p;
+    if (tid == 0) sel[0] = 4 * top + pos + 1 - 4 * nb;
+}
+
 // ---- CPU decode attention over a host-RAM KV cache (src/host_attn.rs), through a mapped mailbox ----
 // ha_post copies the queries and positions into mapped memory, then raises the request (word 0) with a fresh
 // sequence number and the layer's context address (words 4-5). The CPU worker spins on it, computes, writes the
