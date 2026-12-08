@@ -420,10 +420,14 @@ impl Runner<'_> {
     /// (GPU; `history` is the prompt without the assistant header, `system` its system and tools block, kept for
     /// later requests that rewrite the history). Returns the logits and the number of tokens reused.
     fn chat(&mut self, tok: &Tokenizer, prompt: &str, history: &str, system: &str, live: &mut term::Live) -> anyhow::Result<(Vec<u32>, Vec<f32>, usize)> {
+        let t = std::time::Instant::now();
         let ids = tok.encode(prompt)?;
         let h = tok.encode(history)?;
         let keep = if ids.starts_with(&h) { h.len() } else { 0 };
         let s = if system.is_empty() { vec![] } else { tok.encode(system)? };
+        if std::env::var_os("STRATA_PF_TIME").is_some_and(|v| v != "0") {
+            term::say(&format!("pf-time encode {} + {} + {} tok: {:.1} ms", ids.len(), h.len(), s.len(), t.elapsed().as_secs_f64() * 1e3));
+        }
         let sys = if ids.starts_with(&s) && s.len() <= keep { s.len() } else { 0 };
         live.prefill_total(ids.len().saturating_sub(keep));
         live.prefill_cached(keep);

@@ -26,6 +26,21 @@ static MTP_FILL_FULL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| st
 /// Fork P1: `prefill_with` lays a one-chunk prompt's slab out for its rows rounded up to this (`STRATA_PF_SHRINK=0`:
 /// always the whole chunk).
 const PF_ROUND: usize = 256;
+/// `STRATA_PF_TIME=1`: log the phases of each prompt (fork P2 instrument). Each phase syncs the device first.
+pub(crate) static PF_TIME: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_PF_TIME").is_some_and(|v| v != "0"));
+pub(crate) struct PfTimer(Option<(std::time::Instant, Vec<(&'static str, f64)>)>);
+impl PfTimer {
+    pub(crate) fn new() -> PfTimer { PfTimer(PF_TIME.then(|| (std::time::Instant::now(), Vec::new()))) }
+    pub(crate) fn mark(&mut self, gpu: &dyn Backend, what: &'static str) {
+        if let Some((t, v)) = self.0.as_mut() { let _ = gpu.sync(); v.push((what, t.elapsed().as_secs_f64() * 1e3)); *t = std::time::Instant::now(); }
+    }
+    pub(crate) fn report(&self, head: &str) {
+        if let Some((_, v)) = &self.0 { crate::say!("pf-time {head}: {}", v.iter().map(|(w, ms)| format!("{w} {ms:.1}")).collect::<Vec<_>>().join(", ")); }
+    }
+}
+
+static PF_CPU_MAX: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| std::env::var("STRATA_PF_CPU_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(1024));
+
 fn pf_shrink() -> bool { std::env::var("STRATA_PF_SHRINK").map_or(true, |v| v != "0") }
 
 /// Number of staging sections rotated by the copy and compute pipeline.
@@ -242,22 +257,28 @@ impl GpuModel<'_> {
         // prefill takes that prefix of the lent slab and only the experts there leave and come back, not all of them
         // (636 slots, ~1 GB, on Qwen4 35B-A3B at 8 GB: most of a short follow-up's prefill). `STRATA_PF_SHRINK=0` off.
         let rows = if nchunks == 1 && pf_shrink() { tokens.len().next_multiple_of(PF_ROUND) } else { chunk };
+        let mut tm = PfTimer::new();
         self.set_rows(rows);
         let r = (|| {
             self.lend_experts(true)?;
+            tm.mark(&*self.gpu, "lend");
             for (i, ch) in tokens.chunks(chunk).enumerate() {
                 if i > 0 { let cur = self.cur; between(self)?; self.use_slot(cur); }
                 self.prefill_chunk(ch, None, None)?;
                 crate::term::prefilled(ch.len());
                 if every > 0 && (i + 1) % every == 0 && i + 1 < nchunks { self.adapt_experts()?; }
             }
+            tm.mark(&*self.gpu, "chunks");
             anyhow::Ok(())
         })();
         self.set_rows(chunk);
         r?;
         // The prompt's routing predicts the reply's: place its hot experts now instead of 64 per adapt during decode.
         self.adapt_experts()?;
+        tm.mark(&*self.gpu, "adapt");
         self.lend_experts(false)?;
+        tm.mark(&*self.gpu, "take_back");
+        tm.report(&format!("prefill_with {} tok", tokens.len()));
         let s = self.tail();
         let (g, ne) = (&s.gpu, s.m.cfg.n_embd);
         let h = s.bufs["h"].addr();
@@ -371,25 +392,35 @@ impl GpuModel<'_> {
     pub fn prefill_cached_with(&mut self, tokens: &[u32], sys: usize, keep: usize, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<(Vec<f32>, usize)> {
         anyhow::ensure!(sys <= keep && keep < tokens.len(), "prefill_cached: sys {sys}, keep {keep} of {} tokens", tokens.len());
+        let mut tm = PfTimer::new();
         self.reset_shortlist();
         self.note_short_tokens(tokens);
+        tm.mark(&*self.gpu, "shortlist");
         let reused = self.cache_begin(tokens, keep)?;
+        tm.mark(&*self.gpu, "cache_begin");
         if sys > reused {
             self.prefill_with(&tokens[reused..sys], between)?;
             self.stash(&tokens[..sys])?;
+            tm.mark(&*self.gpu, "sys+stash");
         }
         let from = reused.max(sys);
         if keep > from {
             self.prefill_with(&tokens[from..keep], between)?;
+            tm.mark(&*self.gpu, "history");
             self.save_state()?;
+            tm.mark(&*self.gpu, "save_state");
             (self.saved_ids, self.saved_owner) = (tokens[..keep].to_vec(), self.owner);
             if let Err(e) = self.sync_saved_to_prompt_cache() {
                 crate::say!("warning: could not save prompt cache: {e:#}");
             }
+            tm.mark(&*self.gpu, "prompt_cache");
         }
         let logits = self.prefill_with(&tokens[keep..], between)?;
+        tm.mark(&*self.gpu, "tail");
         self.ext_draft_sync_prompt(tokens)?;
         if let Some(ng) = self.ngram.as_mut() { ng.begin(tokens); }
+        tm.mark(&*self.gpu, "draft_sync");
+        tm.report(&format!("prefill_cached {} tok, reused {reused}, sys {sys}, keep {keep}", tokens.len()));
         Ok((logits, reused))
     }
 
@@ -629,7 +660,11 @@ impl GpuModel<'_> {
             Ok(at(l.hr))
         };
         let sx = if dense.is_some() { 0 } else { SAME_X };
-        let cpu_enabled = c.hadamard.is_none() && (rows.is_some() || self.m.w.g.moe.prefill_cpu);
+        // Fork P2: a short prompt (at most `STRATA_PF_CPU_MAX` rows, default 1024) computes part of its missed experts
+        // on the CPU even without --prefill-cpu. Its few rows touch nearly every expert of a layer, and staging each
+        // missed one over the link costs the same as for a whole chunk: a ~110-token follow-up spent ~430 ms there.
+        // Longer prompts keep the GPU-only default (--prefill-cpu made a 17k prompt ~12 % slower).
+        let cpu_enabled = c.hadamard.is_none() && (rows.is_some() || self.m.w.g.moe.prefill_cpu || rows.is_none() && t <= *PF_CPU_MAX);
         let fixed_cpu_frac = self.m.w.g.moe.cpu_frac
             .filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
         let early_enabled = rows.is_none() && g.beside_overlaps();
