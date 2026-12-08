@@ -32,6 +32,11 @@ impl Buf {
     pub fn new(addr: u64, len: usize, owner: impl Any + Send + Sync) -> Buf { Buf { addr, len, _owner: std::sync::Arc::new(owner) } }
     pub fn addr(&self) -> u64 { self.addr }
     pub fn len(&self) -> usize { self.len }
+    /// `len` bytes from `off` of this buffer, keeping it alive (a `memset` of part of it).
+    pub fn view(&self, off: usize, len: usize) -> Buf {
+        assert!(off + len <= self.len, "view {off}+{len} past {} bytes", self.len);
+        Buf { addr: self.addr + off as u64, len, _owner: self._owner.clone() }
+    }
 }
 
 #[derive(Clone)]

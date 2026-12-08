@@ -97,6 +97,64 @@ fn prefill_matches_reference() {
     }
 }
 
+/// Fork P1: a one-chunk prompt lays the slab out for its rows only and takes just that prefix of the lent slab.
+/// Its prompt logits must equal the whole-chunk layout's, the decode after it stay within run-to-run noise, and the
+/// lent experts match the file before and after (`STRATA_LEND_CHECK`).
+#[test]
+fn short_prefill_shrinks_slab() {
+    let _gpu = common::gpu_lock();
+    unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1"); std::env::set_var("STRATA_LEND_CHECK", "1") }
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let text = "Rust is a multi-paradigm, general-purpose programming language that emphasizes performance, type safety, \
+                and concurrency. It enforces memory safety, meaning that all references point to valid memory, without \
+                a garbage collector. To simultaneously enforce memory safety and prevent data races, its borrow checker \
+                tracks the object lifetime of all references in a program during compilation. Rust was influenced by";
+    let ids = tok.encode(text).unwrap();
+    let diff = |a: &[f32], b: &[f32]| a.iter().zip(b).fold(0f32, |x, (p, q)| x.max((p - q).abs()));
+    for (bk, gpu) in common::backends() {
+        eprintln!("backend {bk}");
+        let mut gm = GpuModel::load(&m, gpu, 1024, 512, 512 << 20, 0).unwrap();
+        gm.adapt_every = 0;
+        let mut run = |shrink: &str| {
+            unsafe { std::env::set_var("STRATA_PF_SHRINK", shrink) }
+            gm.reset().unwrap();
+            let t0 = std::time::Instant::now();
+            let l = gm.prefill(&ids).unwrap();
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            let mut out = vec![ops::argmax(&l) as u32];
+            // The first steps on a fixed token sequence: their logits compare across runs whatever the argmaxes.
+            let mut steps = Vec::new();
+            for &t in &ids[..4] { steps.push(gm.step(t).unwrap()); }
+            gm.reset().unwrap();
+            gm.prefill(&ids).unwrap();
+            for _ in 0..16 { out.push(ops::argmax(&gm.step(*out.last().unwrap()).unwrap()) as u32); }
+            eprintln!("shrink {shrink}: greedy {out:?}");
+            (l, out, ms, steps)
+        };
+        let (a0, ga, ma, sa) = run("0");
+        let (a1, _, ma1, sa1) = run("0");
+        let (b0, gb, mb, sb) = run("1");
+        let (b1, _, mb1, _) = run("1");
+        // Decode is not run-to-run exact here (CPU and GPU experts, near-ties): the steps after the prompt may differ
+        // between the layouts only as much as between two whole-chunk runs (seen 0.7-4.9 run to run on UD-IQ4_XS).
+        let step_noise = (0..sa.len()).map(|i| diff(&sa[i], &sa1[i])).fold(0f32, f32::max);
+        for i in 0..sa.len() {
+            let ds = diff(&sa[i], &sb[i]);
+            eprintln!("step {i}: max |dlogit| whole run to run {:.4}, shrunk vs whole {ds:.4}", diff(&sa[i], &sa1[i]));
+            assert!(ds <= 2.0 * step_noise + 0.5, "step {i}: shrunk vs whole {ds} past run-to-run {step_noise}");
+        }
+        let (noise, d) = (diff(&a0, &a1), diff(&a0, &b0));
+        eprintln!("{} tokens: whole chunk {ma:.0}/{ma1:.0} ms, shrunk {mb:.0}/{mb1:.0} ms; max |dlogit| run to run {noise:.4}, \
+                   shrunk vs whole {d:.4}, shrunk run to run {:.4}", ids.len(), diff(&b0, &b1));
+        assert_eq!(ops::argmax(&a0), ops::argmax(&b0));
+        assert!(d <= (2.0 * noise).max(0.05), "shrunk layout moved the logits by {d} (run to run {noise})");
+        eprintln!("greedy agree for {} of {} tokens", ga.iter().zip(&gb).take_while(|(x, y)| x == y).count(), ga.len());
+    }
+}
+
 /// GPU MTP draft head matches `Model::mtp_step` per position (prompt plus a few greedy tokens). Both get the GPU's
 /// hidden state, so the check covers the head alone, not the main model's drift. One position may miss: a near-tie in
 /// the head's expert routing sometimes picks a different expert on the two sides (|dlogit| ~1.1, seen on 0991789 too).

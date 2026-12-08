@@ -34,6 +34,11 @@ const STAGE: usize = 16;
 static ZERO_COPY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_ZERO_COPY_EXPERTS").is_some_and(|v| v != "0"));
 static MTP_FILL_FULL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_MTP_FILL_FULL").is_some_and(|v| v == "1"));
 
+/// Fork P1: `prefill_with` lays a one-chunk prompt's slab out for its rows rounded up to this (`STRATA_PF_SHRINK=0`:
+/// always the whole chunk).
+const PF_ROUND: usize = 256;
+fn pf_shrink() -> bool { std::env::var("STRATA_PF_SHRINK").map_or(true, |v| v != "0") }
+
 /// Number of staging sections rotated by the copy and compute pipeline.
 const STAGE_GROUPS: usize = 3;
 
@@ -91,8 +96,53 @@ fn adjust_cpu_frac(frac: f64, cpu: std::time::Duration, gpu: std::time::Duration
 struct Lay { h: usize, a: usize, b: usize, c: usize, d: usize, e: usize, rl: usize, wts: usize, ge: usize, ye: usize, shg: usize, shy: usize, sg: usize, hr: usize,
              xn: usize, lo: usize, hg: usize, pk: usize, pq: usize, pg: usize, pn: usize, pv: usize, inj: usize, mix: usize, mo: usize, emb: usize }
 
+/// The slab's regions for `chunk` rows, and its floats. Every offset is a multiple of `chunk`, so a layout for fewer
+/// rows packs the same regions into the slab's start (fork P1, `Scratch::set_rows`).
+fn layout(c: &crate::config::ModelConfig, chunk: usize) -> (Lay, usize) {
+    let (ne, k) = (c.n_embd, c.n_expert_used.max(1));
+    let (nv, kv, channels) = (c.ssm_dt_rank, c.n_head_kv * c.head_dim, c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state);
+    let q = c.n_head * c.head_dim;
+    let hd = c.hc_n.max(1) * ne;
+    let (h, base) = (hd * chunk, (hd + ne) * chunk); // x (hc_n streams a token) at 0, then h
+    let mut at = base;
+    let mut take = |n: usize| { let o = at; at += n * chunk; o };
+    let (a, b, c2, d, e) = (take((2 * q).max(channels).max(2 * ne)), take(q.max(c.ssm_d_inner)), take(channels.max(3 * kv).max(if c.idx_top_k > 0 { (1 + 2 * super::QSA_H) * super::QSA_D } else { 0 })), take(q.max(c.ssm_d_inner)), take(2 * nv));
+    let mix_end = at;
+    at = base;
+    let mut take = |n: usize| { let o = at; at += n * chunk; o };
+    let (rl, wts, ge) = (take(c.n_expert), take(k), take((k * c.n_ff_exp).max(c.n_ff)));
+    let (ye, shg, shy, sg) = (take(k * ne), take(c.n_ff_shexp), take(ne), take(1));
+    let hr = take(if c.hadamard.is_some() { ne } else { 0 });  // Gyro files: the rotated h
+    let mut total = at.max(mix_end);
+    // A dense rotated file rotates mixer inputs too, so its "hr" overlaps neither region.
+    let hr = if c.hadamard.as_ref().is_some_and(|r| r.dense) { total += ne * chunk; total - ne * chunk } else { hr };
+    let (mut xn, mut lo, mut hg, mut pk, mut pq, mut pg, mut pn, mut pv, mut inj, mut mix, mut mo, mut emb) = Default::default();
+    if c.hc_n > 0 {
+        at = base;
+        let mut take = |n: usize| { let o = at; at += n * chunk; o };
+        (xn, lo, hg, pk, pq, pg, pn, pv) = (take(hd), take(c.hc_rank), take(hd), take(hd), take(hd), take(hd), take(hd), take(ne));
+        at = at.max(total);
+        let mut take = |n: usize| { let o = at; at += n * chunk; o };
+        (inj, mix, mo, emb) = (take(c.hc_n), take(ne), take(ne), take(ne));
+        total = at;
+    } else if c.mhc_streams > 0 {
+        let md = c.mhc_streams * ne;
+        at = base;
+        let mut take = |n: usize| { let o = at; at += n * chunk; o };
+        xn = take(md);
+        at = at.max(total);
+        let mut take = |n: usize| { let o = at; at += n * chunk; o };
+        (hg, mix, mo) = (take(md), take(ne), take(ne));
+        total = at;
+    }
+    (Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, hr, xn, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb }, total)
+}
+
 pub(super) struct Scratch {
     pub chunk: usize,
+    /// Rows the current layout holds (`chunk`, or fewer for a short prompt) and the slab bytes it spans.
+    rows: usize,
+    used: usize,
     lay: Lay,
     slab: Buf,
     /// `[chunk, 3 * n_embd]` hidden states captured before EAGLE3 `extract_layers`.
@@ -123,44 +173,10 @@ impl Scratch {
             stage_bytes = stage_bytes.max(b);
         }
         let (ne, k) = (c.n_embd, c.n_expert_used.max(1));
-        let (nv, kv, channels) = (c.ssm_dt_rank, c.n_head_kv * c.head_dim, c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state);
-        let q = c.n_head * c.head_dim;
-        let hd = c.hc_n.max(1) * ne;
-        let (h, base) = (hd * chunk, (hd + ne) * chunk); // x (hc_n streams a token) at 0, then h
-        let mut at = base;
-        let mut take = |n: usize| { let o = at; at += n * chunk; o };
-        let (a, b, c2, d, e) = (take((2 * q).max(channels).max(2 * ne)), take(q.max(c.ssm_d_inner)), take(channels.max(3 * kv).max(if c.idx_top_k > 0 { (1 + 2 * super::QSA_H) * super::QSA_D } else { 0 })), take(q.max(c.ssm_d_inner)), take(2 * nv));
-        let mix_end = at;
-        at = base;
-        let mut take = |n: usize| { let o = at; at += n * chunk; o };
-        let (rl, wts, ge) = (take(c.n_expert), take(k), take((k * c.n_ff_exp).max(c.n_ff)));
-        let (ye, shg, shy, sg) = (take(k * ne), take(c.n_ff_shexp), take(ne), take(1));
-        let hr = take(if c.hadamard.is_some() { ne } else { 0 });  // Gyro files: the rotated h
-        let mut total = at.max(mix_end);
-        // A dense rotated file rotates mixer inputs too, so its "hr" overlaps neither region.
-        let hr = if c.hadamard.as_ref().is_some_and(|r| r.dense) { total += ne * chunk; total - ne * chunk } else { hr };
-        let (mut xn, mut lo, mut hg, mut pk, mut pq, mut pg, mut pn, mut pv, mut inj, mut mix, mut mo, mut emb) = Default::default();
-        if c.hc_n > 0 {
-            at = base;
-            let mut take = |n: usize| { let o = at; at += n * chunk; o };
-            (xn, lo, hg, pk, pq, pg, pn, pv) = (take(hd), take(c.hc_rank), take(hd), take(hd), take(hd), take(hd), take(hd), take(ne));
-            at = at.max(total);
-            let mut take = |n: usize| { let o = at; at += n * chunk; o };
-            (inj, mix, mo, emb) = (take(c.hc_n), take(ne), take(ne), take(ne));
-            total = at;
-        } else if c.mhc_streams > 0 {
-            let md = c.mhc_streams * ne;
-            at = base;
-            let mut take = |n: usize| { let o = at; at += n * chunk; o };
-            xn = take(md);
-            at = at.max(total);
-            let mut take = |n: usize| { let o = at; at += n * chunk; o };
-            (hg, mix, mo) = (take(md), take(ne), take(ne));
-            total = at;
-        }
+        let (lay, total) = layout(c, chunk);
         let n_tiles = 3 * (chunk * k / GEMM_BM + 2 * c.n_expert);
         Ok(Scratch {
-            chunk, lay: Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, hr, xn, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb },
+            chunk, rows: chunk, used: 4 * total, lay,
             slab: gpu.zeros::<f32>(total)?,
             feat: if c.eagle3.is_some() { Some(gpu.zeros::<f32>(3 * ne * chunk)?) } else { None },
             dflash_feat: c.dflash.as_ref().map(|dc| gpu.zeros::<f32>(dc.target_layer_ids.len() * ne * chunk)).transpose()?,
@@ -172,6 +188,14 @@ impl Scratch {
 
     /// The slab, which the expert cache borrows between prompts (`ExpertCache::attach_lend`).
     pub fn slab(&self) -> &Buf { &self.slab }
+
+    /// Lay the regions out for `rows` rows (at most `chunk`) at the slab's start.
+    fn set_rows(&mut self, c: &crate::config::ModelConfig, rows: usize) {
+        let rows = rows.clamp(1, self.chunk);
+        if rows == self.rows { return; }
+        let (lay, total) = layout(c, rows);
+        (self.lay, self.rows, self.used) = (lay, rows, 4 * total);
+    }
 
     /// Bytes of VRAM this scratch takes.
     pub fn bytes(&self) -> usize {
@@ -226,18 +250,28 @@ impl GpuModel<'_> {
         // so the later chunks run with the placement the first ones showed (0 = off, the default; untested on real hardware).
         let every = std::env::var("STRATA_PF_ADAPT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
         let nchunks = tokens.len().div_ceil(chunk);
-        self.lend_experts(true)?;
-        if self.pipe_ok(every, nchunks) {
-            self.prefill_pipelined(tokens, chunk)?;
-        } else {
-            for (i, ch) in tokens.chunks(chunk).enumerate() {
-                if i > 0 { let cur = self.cur; between(self)?; self.use_slot(cur); }
-                self.kv_room(ch.len())?;
-                self.prefill_chunk(ch, None, None)?;
-                crate::term::prefilled(ch.len());
-                if every > 0 && (i + 1) % every == 0 && i + 1 < nchunks { self.adapt_experts()?; }
+        // Fork P1: a prompt of one chunk lays the slab out for its rows only (rounded up to `PF_ROUND`), so the
+        // prefill takes that prefix of the lent slab and only the experts there leave and come back, not all of them
+        // (636 slots, ~1 GB, on Qwen4 35B-A3B at 8 GB: most of a short follow-up's prefill). `STRATA_PF_SHRINK=0` off.
+        let rows = if nchunks == 1 && pf_shrink() { tokens.len().next_multiple_of(PF_ROUND) } else { chunk };
+        self.set_rows(rows);
+        let r = (|| {
+            self.lend_experts(true)?;
+            if self.pipe_ok(every, nchunks) {
+                self.prefill_pipelined(tokens, chunk)?;
+            } else {
+                for (i, ch) in tokens.chunks(chunk).enumerate() {
+                    if i > 0 { let cur = self.cur; between(self)?; self.use_slot(cur); }
+                    self.kv_room(ch.len())?;
+                    self.prefill_chunk(ch, None, None)?;
+                    crate::term::prefilled(ch.len());
+                    if every > 0 && (i + 1) % every == 0 && i + 1 < nchunks { self.adapt_experts()?; }
+                }
             }
-        }
+            anyhow::Ok(())
+        })();
+        self.set_rows(chunk);
+        r?;
         // The prompt's routing predicts the reply's: place its hot experts now instead of 64 per adapt during decode.
         self.adapt_experts()?;
         self.lend_experts(false)?;
@@ -421,6 +455,15 @@ impl GpuModel<'_> {
         Ok(h)
     }
 
+    /// `Scratch::set_rows` on every part of a split model.
+    fn set_rows(&mut self, rows: usize) {
+        let mut p = Some(&mut *self);
+        while let Some(q) = p {
+            if let Some(pf) = q.pf.as_mut() { pf.set_rows(&q.m.cfg, rows); }
+            p = q.next.as_deref_mut();
+        }
+    }
+
     /// `out`: hand the lent prefill slab back to the prefill (its extra expert slots empty), else fill the extra
     /// slots again with hot experts. All parts of a split model.
     fn lend_experts(&mut self, out: bool) -> anyhow::Result<()> {
@@ -431,7 +474,9 @@ impl GpuModel<'_> {
                 // into them during decode) and right after they are uploaded again.
                 let check = std::env::var_os("STRATA_LEND_CHECK").is_some_and(|v| v != "0");
                 if out && check { let (n, bad) = cache.check_lent(q.m, &*q.gpu)?; crate::say!("lend check before prefill: {bad} of {n} lent experts differ from the file"); }
-                if out { cache.lend_out(q.m, &*q.gpu)?; } else { cache.take_back(q.m, &*q.gpu)?; }
+                // The prefill takes the slab bytes its current layout spans (all of them unless `prefill_with` shrank it).
+                let bytes = q.pf.as_ref().map_or(usize::MAX, |p| p.used);
+                if out { cache.lend_out(q.m, &*q.gpu, bytes)?; } else { cache.take_back(q.m, &*q.gpu)?; }
                 if !out && check { let (n, bad) = cache.check_lent(q.m, &*q.gpu)?; crate::say!("lend check after upload: {bad} of {n} lent experts differ from the file"); }
             }
             p = q.next.as_deref_mut();
@@ -681,7 +726,8 @@ impl GpuModel<'_> {
         };
         let c = &self.m.cfg;
         let pf = self.pf.as_ref().unwrap();
-        let (g, mut t, n, eps, ne) = (&self.gpu, toks.len(), pf.chunk, c.eps, c.n_embd);
+        let (g, mut t, n, eps, ne) = (&self.gpu, toks.len(), pf.rows, c.eps, c.n_embd);
+        debug_assert!(t <= n, "{t} rows in a layout for {n}");
         let d = c.hc_n.max(1) * ne;
         let tl2 = std::time::Instant::now();
         let mut pp = Pp::new(&**g)?;
@@ -1476,7 +1522,7 @@ impl GpuModel<'_> {
             && let Some(dff) = &pf.dflash_feat
         {
             let g = &self.gpu;
-            let (l, n, base) = (&pf.lay, pf.chunk, pf.slab.addr());
+            let (l, n, base) = (&pf.lay, pf.rows, pf.slab.addr());
             let at = |o: usize| base + 4 * o as u64;
             let h = at(l.h);
             let dc = &df.cfg;

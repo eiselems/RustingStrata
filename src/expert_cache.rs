@@ -39,8 +39,10 @@ impl Pool {
 }
 
 /// The prefill scratch's slab, lent to the pools as extra slots between prompts (`STRATA_LEND_PREFILL`, default on).
-/// `out`: the slab belongs to the prefill now and the extra slots hold no expert.
-struct Lend { buf: Buf, out: bool }
+/// `out`: the prefill holds the slab's first `lim` bytes now and the extra slots there hold no expert (fork P1: a short
+/// prompt takes only the rows it needs; each pool's extra slots run down from the slab's end, so the slots a prefix
+/// of the slab covers are the last positions of each pool and are dropped by truncating its owners).
+struct Lend { buf: Buf, out: bool, lim: usize }
 
 /// Slots for `frac` of a pool's `k` experts, at least `min` and at most `k`.
 fn pool_slots(frac: f64, k: usize, min: usize) -> usize { ((frac * k as f64) as usize).max(min).min(k) }
@@ -330,8 +332,9 @@ impl ExpertCache {
         // A buffer slot, or an extra slot in the lent slab.
         let (dst, at) = if slot < pool.cap() { (&pool.buf, slot * pool.slot_bytes) } else {
             let l = self.lend.as_ref().expect("an extra slot without a lent slab");
-            debug_assert!(!l.out, "placing into a slab the prefill holds");
-            (&l.buf, (pool.addr(slot) - l.buf.addr()) as usize)
+            let at = (pool.addr(slot) - l.buf.addr()) as usize;
+            debug_assert!(!l.out || at >= l.lim, "placing into the part of the slab the prefill holds");
+            (&l.buf, at)
         };
         for (name, mat) in MATS.iter().zip(&lx.mats) {
             let t = m.w.layer(il, name)?.expert(e, self.n_expert);
@@ -425,8 +428,10 @@ impl ExpertCache {
             let mut a = at + (p.buf.addr() as i128 - at as i128).rem_euclid(sb as i128) as u64;
             p.extra.clear();
             while a + sb <= region_end { p.extra.push(a); a += sb; }
-            let lo = p.extra.first().copied().unwrap_or(p.buf.addr()).min(p.buf.addr());
-            let hi = p.extra.last().copied().unwrap_or(0).max(p.buf.addr() + p.buf.len() as u64);
+            // Highest address first: a short prompt's prefix of the slab empties the last positions only (`lend_out`).
+            p.extra.reverse();
+            let lo = p.extra.last().copied().unwrap_or(p.buf.addr()).min(p.buf.addr());
+            let hi = p.extra.first().copied().unwrap_or(0).max(p.buf.addr() + p.buf.len() as u64);
             anyhow::ensure!((hi - lo) / sb < i32::MAX as u64, "lent slab too far from an expert pool");
             p.base = lo;
             n += p.extra.len();
@@ -441,31 +446,38 @@ impl ExpertCache {
             }
         }
         for il in 0..self.layers.len() { self.sync_table(gpu, il)?; }
-        self.lend = Some(Lend { buf: slab, out: true });
+        self.lend = Some(Lend { lim: slab.len(), buf: slab, out: true });
         self.take_back(m, gpu)?;
         Ok(n)
     }
 
-    /// Before a chunked prefill: the experts in the lent slots go back to the CPU and the slab, zeroed as at its
-    /// allocation, belongs to the prefill. No-op when nothing is lent or it is out already.
-    pub fn lend_out(&mut self, m: &Model, gpu: &dyn Backend) -> anyhow::Result<()> {
+    /// Before a chunked prefill: the experts in the lent slots within the slab's first `bytes` go back to the CPU and
+    /// those bytes, zeroed as at the slab's allocation, belong to the prefill. No-op when nothing is lent or that
+    /// much is out already.
+    pub fn lend_out(&mut self, m: &Model, gpu: &dyn Backend, bytes: usize) -> anyhow::Result<()> {
         self.commit_swaps(m, gpu)?;
-        let Some(l) = self.lend.as_mut().filter(|l| !l.out) else { return Ok(()) };
-        l.out = true;
+        let Some(l) = self.lend.as_mut() else { return Ok(()) };
+        let bytes = bytes.min(l.buf.len());
+        let from = if l.out { l.lim } else { 0 };
+        if bytes <= from { return Ok(()) }
+        (l.out, l.lim) = (true, bytes);
+        let end = l.buf.addr() + bytes as u64;
         let mut touched = Vec::new();
         for p in &mut self.pools {
             let cap = p.cap();
-            for &(il, e) in &p.owner[cap.min(p.owner.len())..] {
+            // Extra slots run down in address: those wholly past `end` stay.
+            let keep = cap + p.extra.iter().take_while(|&&a| a >= end).count();
+            for &(il, e) in &p.owner[keep.min(p.owner.len())..] {
                 self.layers[il].as_mut().unwrap().table[e] = -1;
                 touched.push(il);
             }
-            p.owner.truncate(cap);
+            p.owner.truncate(keep);
         }
         touched.sort();
         touched.dedup();
         for il in touched { self.sync_table(gpu, il)?; }
         let buf = self.lend.as_ref().unwrap().buf.clone();
-        gpu.memset(&buf)
+        gpu.memset(&buf.view(from, bytes - from))
     }
 
     /// After a prefill: fill the lent slots again with each pool's hottest experts on the CPU (by `counts`, then the
@@ -473,7 +485,7 @@ impl ExpertCache {
     pub fn take_back(&mut self, m: &Model, gpu: &dyn Backend) -> anyhow::Result<()> {
         self.commit_swaps(m, gpu)?;
         let Some(l) = self.lend.as_mut().filter(|l| l.out) else { return Ok(()) };
-        l.out = false;
+        (l.out, l.lim) = (false, 0);
         let n = self.n_expert;
         let mut touched = Vec::new();
         for p in 0..self.pools.len() {
